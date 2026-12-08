@@ -76,3 +76,5 @@ pub mod allocated;
 pub mod fold;
 
 pub mod dce;
+
+pub mod cse;
