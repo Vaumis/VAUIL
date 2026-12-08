@@ -17,11 +17,15 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
         match *op {
             Inst::Const(v)=>{b.extend([0x48,0xb8]);b.extend(v.to_le_bytes());}
             Inst::Arg(n)=>b.extend(match n {0=>[0x48,0x89,0xf0],1=>[0x48,0x89,0xd0],_=>return Err("argument")}),
-            Inst::Add(x,y)=>{
+            Inst::Add(x,y)|Inst::Sub(x,y)|Inst::Mul(x,y)=>{
                 transfer(&mut b,a.locations[x],false);
                 match a.locations[y] {
-                    Location::Register(r)=>b.extend([0x4c,0x01,0xc0+8*r as u8]),
-                    Location::Spill(s)=>{b.extend([0x48,0x03,0x84,0x24]);b.extend(((s*8) as u32).to_le_bytes());}
+                    Location::Register(r)=>match *op {
+                        Inst::Add(..)=>b.extend([0x4c,0x01,0xc0+8*r as u8]),
+                        Inst::Sub(..)=>b.extend([0x4c,0x29,0xc0+8*r as u8]),
+                        _=>b.extend([0x49,0x0f,0xaf,0xc0+r as u8]),
+                    },
+                    Location::Spill(s)=>{match *op { Inst::Add(..)=>b.extend([0x48,0x03,0x84,0x24]), Inst::Sub(..)=>b.extend([0x48,0x2b,0x84,0x24]), _=>b.extend([0x48,0x0f,0xaf,0x84,0x24]) };b.extend(((s*8) as u32).to_le_bytes());}
                 }
                 b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
             }
