@@ -78,3 +78,5 @@ pub mod fold;
 pub mod dce;
 
 pub mod cse;
+
+pub mod simplify;
