@@ -29,6 +29,15 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
                 }
                 if !facts[i].nontrapping {b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);}
             }
+            Inst::Div(a,c) if matches!(p.code[c],Inst::Const(n) if n>0 && (n as u64).is_power_of_two())=>{
+                let Inst::Const(n)=p.code[c] else {unreachable!()};
+                slot(&mut b,&[0x48,0x8b,0x84,0x24],a);
+                let k=n.trailing_zeros() as u8;
+                if k!=0 {
+                    // Bias negative dividends before arithmetic shift (round toward zero).
+                    b.extend([0x48,0x89,0xc1,0x48,0xc1,0xf9,63,0x48,0xc1,0xe9,64-k,0x48,0x01,0xc8,0x48,0xc1,0xf8,k]);
+                }
+            }
             Inst::Div(a,c)=>{
                 // RCX divisor; RDX is also the second input argument, preserve it.
                 b.extend([0x49,0x89,0xd0]);
