@@ -37,11 +37,13 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
                 transfer(&mut b,a.locations[y],false);
                 b.extend([0x48,0x89,0xc1]);
                 transfer(&mut b,a.locations[x],false);
+                if !facts[i].nontrapping {
                 b.extend([0x48,0x85,0xc9,0x0f,0x84]);zero_fixups.push(b.len());b.extend([0;4]);
                 // Compare dividend with MIN using a rotate-free immediate test:
                 // MIN / -1 is the only signed division overflow.
                 b.extend([0x48,0x83,0xf9,0xff,0x75,0x13,0x48,0xba,0,0,0,0,0,0,0,0x80,0x48,0x39,0xd0,0x0f,0x84]);
                 fixups.push(b.len());b.extend([0;4]);
+                }
                 b.extend([0x48,0x99,0x48,0xf7,0xf9]);
             }
         }
@@ -71,4 +73,13 @@ fn proven_add_omits_overflow_branch(){
     assert!(!b.windows(2).any(|w|w==[0x0f,0x80]));
     let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(1),Inst::Add(0,1)],result:2};
     assert!(compile(&p).unwrap().windows(2).any(|w|w==[0x0f,0x80]));
+}
+
+#[test]
+fn proven_division_omits_zero_check(){
+    let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(2),Inst::Div(0,1)],result:2};
+    let b=compile(&p).unwrap();
+    assert!(!b.windows(5).any(|w|w==[0x48,0x85,0xc9,0x0f,0x84]));
+    let p=Program{arity:2,code:vec![Inst::Arg(0),Inst::Arg(1),Inst::Div(0,1)],result:2};
+    assert!(compile(&p).unwrap().windows(5).any(|w|w==[0x48,0x85,0xc9,0x0f,0x84]));
 }
