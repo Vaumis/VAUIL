@@ -1,0 +1,4 @@
+# RFC 0002 — semantic revisions
+Status: proposed; experimental expression-only prototype.
+Canonical expression bytes use ASCII JSON without whitespace, validated by the reference type checker. SHA-256 with domain prefix VAUIL-expression-v0 followed by NUL identifies a revision, not a node identity. An edit carries a base revision, positional path and replacement subtree. Reject stale bases, invalid paths and ill-typed results; never mutate the original. This is optimistic conflict detection, not automatic merging or a concurrency-safe storage service.
+Future work: stable opaque node IDs, module support, canonical cross-language test vectors, bounded replacement decoding, transactional compare-and-swap storage, semantic merge and authenticated provenance. Evaluate patch token costs against full source rewrites including context and repair overhead.
