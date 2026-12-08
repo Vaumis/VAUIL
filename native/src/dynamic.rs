@@ -35,26 +35,59 @@ pub fn emit_checked_windows(op: Operation) -> Vec<u8> {
     code
 }
 
+// Internal short-branch assembler. Labels are indices into a fixed table.
+#[derive(Default)]
+struct Branches {
+    bytes: Vec<u8>,
+    labels: [Option<usize>; 3],
+    fixups: Vec<(usize, usize)>,
+}
+impl Branches {
+    fn emit(&mut self, bytes: &[u8]) { self.bytes.extend_from_slice(bytes); }
+    fn jump(&mut self, opcode: u8, label: usize) {
+        self.bytes.push(opcode);
+        self.fixups.push((self.bytes.len(), label));
+        self.bytes.push(0);
+    }
+    fn bind(&mut self, label: usize) {
+        assert!(self.labels[label].replace(self.bytes.len()).is_none());
+    }
+    fn finish(mut self) -> Result<Vec<u8>, &'static str> {
+        for (pos,label) in self.fixups {
+            let target = self.labels[label].ok_or("unbound label")?;
+            let delta = target as i64 - (pos as i64 + 1);
+            self.bytes[pos] = i8::try_from(delta).map_err(|_| "branch out of range")? as u8;
+        }
+        Ok(self.bytes)
+    }
+}
 /// System V division: status 2 for zero divisor, 1 for overflow.
-/// Preserve output pointer in R8 because CQO/IDIV clobber RDX.
 pub fn emit_div_system_v() -> Vec<u8> {
-    vec![
-        0x49,0x89,0xd0, // mov r8,rdx
-        0x48,0x85,0xf6, // test rsi,rsi
-        0x74,0x23, // jz zero (offset 43)
-        0x48,0x89,0xf8, // mov rax,rdi
-        0x48,0x83,0xfe,0xff, // cmp rsi,-1
-        0x75,0x0f, // jne divide (offset 32)
-        0x49,0xb9,0,0,0,0,0,0,0,0x80, // mov r9,MIN
-        0x4c,0x39,0xc8, // cmp rax,r9
-        0x74,0x11, // je overflow (offset 49)
-        0x48,0x99, // cqo
-        0x48,0xf7,0xfe, // idiv rsi
-        0x49,0x89,0x00, // mov [r8],rax
-        0x31,0xc0,0xc3, // success
-        0xb8,2,0,0,0,0xc3, // zero
-        0xb8,1,0,0,0,0xc3, // overflow
-    ]
+    let mut a = Branches::default();
+    a.emit(&[0x49,0x89,0xd0,0x48,0x85,0xf6]);
+    a.jump(0x74,0);
+    a.emit(&[0x48,0x89,0xf8,0x48,0x83,0xfe,0xff]);
+    a.jump(0x75,1);
+    a.emit(&[0x49,0xb9,0,0,0,0,0,0,0,0x80,0x4c,0x39,0xc8]);
+    a.jump(0x74,2);
+    a.bind(1);
+    a.emit(&[0x48,0x99,0x48,0xf7,0xfe,0x49,0x89,0x00,0x31,0xc0,0xc3]);
+    a.bind(0);
+    a.emit(&[0xb8,2,0,0,0,0xc3]);
+    a.bind(2);
+    a.emit(&[0xb8,1,0,0,0,0xc3]);
+    a.finish().expect("fixed division template")
+}
+#[test]
+fn invalid_fixups() {
+    let mut a=Branches::default();
+    a.jump(0x74,0);
+    assert_eq!(a.finish(),Err("unbound label"));
+    let mut a=Branches::default();
+    a.jump(0x74,0);
+    a.emit(&[0;128]);
+    a.bind(0);
+    assert_eq!(a.finish(),Err("branch out of range"));
 }
 #[test]
 fn windows_encoding() {
