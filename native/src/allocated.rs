@@ -1,0 +1,45 @@
+//! System V x86-64, output RDI, arguments RSI/RDX.
+//! Abstract registers map to R8-R11; RAX is scratch.
+use crate::{ssa::{Program,Inst},regalloc::{allocate,Location}};
+pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
+    if p.arity>2 {return Err("unsupported arity");}
+    let a=allocate(p,4)?;
+    let frame=(a.spill_slots*8) as u32;
+    let mut b=vec![0x48,0x81,0xec]; b.extend(frame.to_le_bytes());
+    let mut fixups=Vec::new();
+    fn transfer(b:&mut Vec<u8>,l:Location,store:bool) {
+        match l {
+            Location::Register(r)=>b.extend([if store {0x49}else{0x4c},0x89,if store {0xc0+r as u8}else{0xc0+(r as u8)*8}]),
+            Location::Spill(s)=>{b.extend([0x48,if store {0x89}else{0x8b},0x84,0x24]);b.extend(((s*8) as u32).to_le_bytes());}
+        }
+    }
+    for (i,op) in p.code.iter().enumerate() {
+        match *op {
+            Inst::Const(v)=>{b.extend([0x48,0xb8]);b.extend(v.to_le_bytes());}
+            Inst::Arg(n)=>b.extend(match n {0=>[0x48,0x89,0xf0],1=>[0x48,0x89,0xd0],_=>return Err("argument")}),
+            Inst::Add(x,y)=>{
+                transfer(&mut b,a.locations[x],false);
+                match a.locations[y] {
+                    Location::Register(r)=>b.extend([0x4c,0x01,0xc0+8*r as u8]),
+                    Location::Spill(s)=>{b.extend([0x48,0x03,0x84,0x24]);b.extend(((s*8) as u32).to_le_bytes());}
+                }
+                b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
+            }
+            _=>return Err("unsupported instruction"),
+        }
+        transfer(&mut b,a.locations[i],true);
+    }
+    transfer(&mut b,a.locations[p.result],false);
+    b.extend([0x48,0x89,0x07,0x31,0xc0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    let fail=b.len();
+    b.extend([0xb8,1,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    for pos in fixups {let d=i32::try_from(fail as i64-pos as i64-4).map_err(|_|"branch range")?;b[pos..pos+4].copy_from_slice(&d.to_le_bytes());}
+    Ok(b)
+}
+#[test]
+fn register_path() {
+    let p=Program{arity:2,code:vec![Inst::Arg(0),Inst::Arg(1),Inst::Add(0,1)],result:2};
+    let b=compile(&p).unwrap();
+    assert_eq!(&b[..7], &[0x48,0x81,0xec,0,0,0,0]);
+    assert!(b.len()<crate::lower::compile(&p).unwrap().len());
+}
