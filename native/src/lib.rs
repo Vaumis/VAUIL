@@ -80,3 +80,5 @@ pub mod dce;
 pub mod cse;
 
 pub mod simplify;
+
+pub mod range;
