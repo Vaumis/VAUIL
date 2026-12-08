@@ -7,6 +7,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     let frame=(p.code.len()*8) as u32;
     let mut b=vec![0x48,0x81,0xec];
     b.extend(frame.to_le_bytes());
+    let facts=crate::range::analyze(p)?;
     let mut fixups=Vec::new();
     let mut zero_fixups=Vec::new();
     // ABI: output pointer RDI, input arguments RSI and RDX.
@@ -26,7 +27,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
                     Inst::Sub(..)=>slot(&mut b,&[0x48,0x2b,0x84,0x24],c),
                     _=>slot(&mut b,&[0x48,0x0f,0xaf,0x84,0x24],c),
                 }
-                b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
+                if !facts[i].nontrapping {b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);}
             }
             Inst::Div(a,c)=>{
                 // RCX divisor; RDX is also the second input argument, preserve it.
@@ -72,4 +73,13 @@ fn argument_lowering() {
     assert_eq!(&b[7..10], &[0x48,0x89,0xf0]);
     assert_eq!(&b[18..21], &[0x48,0x89,0xd0]);
     assert_eq!(p.evaluate(&[40,2]),Ok(42));
+}
+
+#[test]
+fn proven_add_omits_overflow_branch(){
+    let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(0),Inst::Add(0,1)],result:2};
+    let b=compile(&p).unwrap();
+    assert!(!b.windows(2).any(|w|w==[0x0f,0x80]));
+    let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(1),Inst::Add(0,1)],result:2};
+    assert!(compile(&p).unwrap().windows(2).any(|w|w==[0x0f,0x80]));
 }
