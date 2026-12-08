@@ -58,3 +58,5 @@ fn arm_encoding() {
     assert_eq!(&emit_i64_aarch64(42)[..4], &[0x40,0x05,0x80,0xd2]);
     assert_eq!(&emit_i64_aarch64(42)[16..], &[0xc0,0x03,0x5f,0xd6]);
 }
+
+pub mod expression;
