@@ -20,3 +20,22 @@ def replace_body(module, base, name, body):
             decl[3] = deepcopy(body)
             return candidate, module_revision(candidate)
     raise Invalid("E_FUNCTION")
+
+def merge_bodies(base, left, right):
+    """Three-way merge of body-only changes; no automatic semantic equivalence."""
+    for module in (base, left, right):
+        module_revision(module)
+    def shape(module):
+        return [d[:3] for d in module["functions"]], module["entry"]
+    if shape(base) != shape(left) or shape(base) != shape(right):
+        raise Invalid("E_MERGE_SHAPE")
+    candidate = deepcopy(base)
+    for dst, original, a, b in zip(candidate["functions"], base["functions"], left["functions"], right["functions"]):
+        old, x, y = original[3], a[3], b[3]
+        if x == y or y == old:
+            dst[3] = deepcopy(x)
+        elif x == old:
+            dst[3] = deepcopy(y)
+        else:
+            raise Invalid("E_CONFLICT")
+    return candidate, module_revision(candidate)
