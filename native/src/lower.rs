@@ -58,7 +58,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
 }
 #[test]
 fn lowering() {
-    let p=Program{arity:0,code:vec![Inst::Const(40),Inst::Const(2),Inst::Add(0,1)],result:2};
+    let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(2),Inst::Add(0,1)],result:2};
     let b=compile(&p).unwrap();
     assert_eq!(&b[..7], &[0x48,0x81,0xec,24,0,0,0]);
     let pos=b.windows(2).position(|w|w==[0x0f,0x80]).unwrap()+2;
