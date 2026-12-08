@@ -37,3 +37,24 @@ mod tests {
         assert_eq!(checked_div(-7,3),Ok(-2));
     }
 }
+
+pub mod elf;
+
+/// AArch64 little-endian constant-return function: MOVZ, three MOVK, RET.
+pub fn emit_i64_aarch64(value: i64) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    let v = value as u64;
+    for i in 0..4 {
+        let base = if i == 0 { 0xd2800000u32 } else { 0xf2800000u32 };
+        let word = base | ((i as u32) << 21) | ((((v >> (16*i)) & 0xffff) as u32) << 5);
+        out[i*4..i*4+4].copy_from_slice(&word.to_le_bytes());
+    }
+    out[16..20].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+    out
+}
+
+#[test]
+fn arm_encoding() {
+    assert_eq!(&emit_i64_aarch64(42)[..4], &[0x40,0x05,0x80,0xd2]);
+    assert_eq!(&emit_i64_aarch64(42)[16..], &[0xc0,0x03,0x5f,0xd6]);
+}
