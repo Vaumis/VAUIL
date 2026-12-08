@@ -70,3 +70,5 @@ pub mod ssa;
 pub mod regalloc;
 
 pub mod lower;
+
+pub mod allocated;
