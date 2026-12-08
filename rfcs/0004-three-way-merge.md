@@ -1,0 +1,3 @@
+# RFC 0004 — conservative three-way body merge
+Status: experimental.
+Validate base and both descendants. Require identical declaration order, signatures and entry expression. For each function, accept identical edits or a change on only one side; reject divergent edits to the same body. Validate the merged module before returning it. Inputs are not mutated. This detects structural conflicts only: disjoint edits may still interact behaviorally. Require behavioral tests and review before integration. No authenticated ancestry, concurrent storage, rename handling or automatic semantic equivalence is provided.
