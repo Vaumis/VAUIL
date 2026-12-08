@@ -59,3 +59,15 @@ fn full_width_results() {
         assert_eq!(execute(&allocated::compile(&p).unwrap(),a,b),want);
     }
 }
+
+#[test]
+fn power_of_two_division(){
+    for d in [1,2,4,256,1i64<<62]{
+        let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(d),Inst::Div(0,1)],result:2};
+        for a in [i64::MIN,i64::MAX,-257,-3,-1,0,1,3,257]{
+            let want=(0,p.evaluate(&[a]).unwrap().to_le_bytes().to_vec());
+            assert_eq!(execute(&lower::compile(&p).unwrap(),a,0),want);
+            assert_eq!(execute(&allocated::compile(&p).unwrap(),a,0),want);
+        }
+    }
+}
