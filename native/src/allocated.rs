@@ -7,6 +7,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     let frame=((a.spill_slots+1)*8) as u32;
     let mut b=vec![0x48,0x81,0xec]; b.extend(frame.to_le_bytes());
     b.extend([0x48,0x89,0x94,0x24]);b.extend((frame-8).to_le_bytes());
+    let facts=crate::range::analyze(p)?;
     let mut fixups=Vec::new();
     let mut zero_fixups=Vec::new();
     fn transfer(b:&mut Vec<u8>,l:Location,store:bool) {
@@ -29,7 +30,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
                     },
                     Location::Spill(s)=>{match *op { Inst::Add(..)=>b.extend([0x48,0x03,0x84,0x24]), Inst::Sub(..)=>b.extend([0x48,0x2b,0x84,0x24]), _=>b.extend([0x48,0x0f,0xaf,0x84,0x24]) };b.extend(((s*8) as u32).to_le_bytes());}
                 }
-                b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
+                if !facts[i].nontrapping {b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);}
             }
             Inst::Div(x,y)=>{
                 // Incoming RDX is saved in the frame; RCX holds divisor.
@@ -61,4 +62,13 @@ fn register_path() {
     let b=compile(&p).unwrap();
     assert_eq!(&b[..7], &[0x48,0x81,0xec,8,0,0,0]);
     assert!(!b.is_empty());
+}
+
+#[test]
+fn proven_add_omits_overflow_branch(){
+    let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(0),Inst::Add(0,1)],result:2};
+    let b=compile(&p).unwrap();
+    assert!(!b.windows(2).any(|w|w==[0x0f,0x80]));
+    let p=Program{arity:1,code:vec![Inst::Arg(0),Inst::Const(1),Inst::Add(0,1)],result:2};
+    assert!(compile(&p).unwrap().windows(2).any(|w|w==[0x0f,0x80]));
 }
