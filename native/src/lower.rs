@@ -8,6 +8,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     let mut b=vec![0x48,0x81,0xec];
     b.extend(frame.to_le_bytes());
     let mut fixups=Vec::new();
+    let mut zero_fixups=Vec::new();
     // ABI: output pointer RDI, input arguments RSI and RDX.
 
     fn slot(b:&mut Vec<u8>, op:&[u8], i:usize) {
@@ -27,7 +28,16 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
                 }
                 b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
             }
-            _=>return Err("unsupported instruction"),
+            Inst::Div(a,c)=>{
+                // RCX divisor; RDX is also the second input argument, preserve it.
+                b.extend([0x49,0x89,0xd0]);
+                slot(&mut b,&[0x48,0x8b,0x84,0x24],a);
+                slot(&mut b,&[0x48,0x8b,0x8c,0x24],c);
+                b.extend([0x48,0x85,0xc9,0x0f,0x84]);zero_fixups.push(b.len());b.extend([0;4]);
+                b.extend([0x48,0x83,0xf9,0xff,0x75,0x13,0x49,0xb9,0,0,0,0,0,0,0,0x80,0x4c,0x39,0xc8,0x0f,0x84]);
+                fixups.push(b.len());b.extend([0;4]);
+                b.extend([0x48,0x99,0x48,0xf7,0xf9,0x4c,0x89,0xc2]);
+            }
         }
         slot(&mut b,&[0x48,0x89,0x84,0x24],i);
     }
@@ -36,6 +46,9 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     b.extend(frame.to_le_bytes());b.push(0xc3);
     let failure=b.len();
     b.extend([0xb8,1,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    let zero=b.len();
+    b.extend([0xb8,2,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    for pos in zero_fixups { let d=i32::try_from(zero as i64-pos as i64-4).map_err(|_|"branch range")?; b[pos..pos+4].copy_from_slice(&d.to_le_bytes()); }
     for pos in fixups {
         let delta=i32::try_from(failure as i64-pos as i64-4).map_err(|_|"branch range")?;
         b[pos..pos+4].copy_from_slice(&delta.to_le_bytes());
