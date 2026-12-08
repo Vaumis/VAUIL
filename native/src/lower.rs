@@ -18,9 +18,13 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
         match *op {
             Inst::Const(v)=>{b.extend([0x48,0xb8]);b.extend(v.to_le_bytes());}
             Inst::Arg(a)=>{b.extend(match a {0=>[0x48,0x89,0xf0],1=>[0x48,0x89,0xd0],_=>return Err("unsupported argument")});}
-            Inst::Add(a,c)=>{
+            Inst::Add(a,c)|Inst::Sub(a,c)|Inst::Mul(a,c)=>{
                 slot(&mut b,&[0x48,0x8b,0x84,0x24],a);
-                slot(&mut b,&[0x48,0x03,0x84,0x24],c);
+                match *op {
+                    Inst::Add(..)=>slot(&mut b,&[0x48,0x03,0x84,0x24],c),
+                    Inst::Sub(..)=>slot(&mut b,&[0x48,0x2b,0x84,0x24],c),
+                    _=>slot(&mut b,&[0x48,0x0f,0xaf,0x84,0x24],c),
+                }
                 b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
             }
             _=>return Err("unsupported instruction"),
