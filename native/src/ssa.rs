@@ -1,7 +1,7 @@
 //! Straight-line SSA experiment. Value IDs are instruction indices.
 use crate::{Error, checked_add, checked_div};
 #[derive(Clone,Copy,Debug)]
-pub enum Inst { Const(i64), Arg(usize), Add(usize,usize), Div(usize,usize) }
+pub enum Inst { Const(i64), Arg(usize), Add(usize,usize), Sub(usize,usize), Mul(usize,usize), Div(usize,usize) }
 pub struct Program { pub arity:usize, pub code:Vec<Inst>, pub result:usize }
 impl Program {
     pub fn verify(&self)->Result<(), &'static str> {
@@ -9,7 +9,7 @@ impl Program {
         for (i,op) in self.code.iter().enumerate() {
             match *op {
                 Inst::Arg(a) if a>=self.arity => return Err("argument"),
-                Inst::Add(a,b)|Inst::Div(a,b) if a>=i || b>=i => return Err("use before definition"),
+                Inst::Add(a,b)|Inst::Sub(a,b)|Inst::Mul(a,b)|Inst::Div(a,b) if a>=i || b>=i => return Err("use before definition"),
                 _=>{}
             }
         }
@@ -19,7 +19,7 @@ impl Program {
         self.verify()?;
         let mut spans:Vec<_>=(0..self.code.len()).map(|i|(i,i)).collect();
         for (i,op) in self.code.iter().enumerate() {
-            if let Inst::Add(a,b)|Inst::Div(a,b)=*op { spans[a].1=i; spans[b].1=i; }
+            if let Inst::Add(a,b)|Inst::Sub(a,b)|Inst::Mul(a,b)|Inst::Div(a,b)=*op { spans[a].1=i; spans[b].1=i; }
         }
         spans[self.result].1=self.code.len();
         Ok(spans)
@@ -32,6 +32,8 @@ impl Program {
             let x=match *op {
                 Inst::Const(n)=>n, Inst::Arg(a)=>args[a],
                 Inst::Add(a,b)=>checked_add(v[a],v[b]).map_err(EvalError::Arithmetic)?,
+                Inst::Sub(a,b)=>v[a].checked_sub(v[b]).ok_or(EvalError::Arithmetic(Error::Overflow))?,
+                Inst::Mul(a,b)=>v[a].checked_mul(v[b]).ok_or(EvalError::Arithmetic(Error::Overflow))?,
                 Inst::Div(a,b)=>checked_div(v[a],v[b]).map_err(EvalError::Arithmetic)?,
             };
             v.push(x);
