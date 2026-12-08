@@ -10,22 +10,25 @@ pub fn allocate(p:&Program, registers:usize)->Result<Allocation,&'static str> {
     let spans=p.live_intervals()?;
     let mut owners=vec![None::<usize>;registers];
     let mut locations=Vec::with_capacity(spans.len());
-    let mut spill_slots=0;
+    let mut spills:Vec<Option<usize>>=Vec::new();
     for (i,&(start,_)) in spans.iter().enumerate() {
         for owner in &mut owners {
             if let Some(v)=*owner {
                 if spans[v].1<start {*owner=None;}
             }
         }
+        for owner in &mut spills {
+            if let Some(v)=*owner {if spans[v].1<start {*owner=None;}}
+        }
         if let Some(r)=owners.iter().position(Option::is_none) {
             owners[r]=Some(i);
             locations.push(Location::Register(r));
         } else {
-            locations.push(Location::Spill(spill_slots));
-            spill_slots+=1;
+            let s=if let Some(s)=spills.iter().position(Option::is_none){spills[s]=Some(i);s}else{let s=spills.len();spills.push(Some(i));s};
+            locations.push(Location::Spill(s));
         }
     }
-    Ok(Allocation{locations,spill_slots})
+    Ok(Allocation{locations,spill_slots:spills.len()})
 }
 #[cfg(test)]
 mod tests {
@@ -41,6 +44,15 @@ mod tests {
         for i in 0..spans.len() { for j in i+1..spans.len() {
             if spans[i].1>=spans[j].0 {assert_ne!(a.locations[i],a.locations[j]);}
         }}
-        assert_eq!(allocate(&p,0).unwrap().spill_slots,5);
+        assert_eq!(allocate(&p,0).unwrap().spill_slots,3);
     }
+}
+
+#[test]
+fn reuses_disjoint_spill_slots(){
+    use crate::ssa::Inst;
+    let p=Program{arity:0,code:(0..100).map(Inst::Const).collect(),result:99};
+    let a=allocate(&p,0).unwrap();
+    assert_eq!(a.spill_slots,1);
+    assert!(a.locations.iter().all(|l|*l==Location::Spill(0)));
 }
