@@ -66,3 +66,5 @@ pub mod dynamic;
 pub mod cfg;
 
 pub mod ssa;
+
+pub mod regalloc;
