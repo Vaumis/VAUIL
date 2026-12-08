@@ -67,3 +67,34 @@ fn constant_call_layout(){
     }
     assert!(emit_constant_call("bad/name",&[]).is_err());
 }
+
+/// Resolve a call against an explicitly supplied symbol address.
+/// Addresses refer to the final mapped image, not host pointers.
+pub fn resolve_call(stub:&CallStub,base:u64,symbols:&std::collections::BTreeMap<String,u64>)->Result<Vec<u8>,&'static str>{
+    let off=stub.relocation_offset;
+    let end=off.checked_add(4).ok_or("invalid relocation")?;
+    if off==0 || end>stub.code.len() || stub.code[off-1]!=0xe8 || stub.code[off..end]!=[0;4]{return Err("invalid relocation");}
+    let target=*symbols.get(&stub.symbol).ok_or("unresolved symbol")?;
+    let next=base.checked_add(u64::try_from(end).map_err(|_|"address overflow")?).ok_or("address overflow")?;
+    let delta=i32::try_from(i128::from(target)-i128::from(next)).map_err(|_|"relocation out of range")?;
+    let mut code=stub.code.clone();
+    code[off..end].copy_from_slice(&delta.to_le_bytes());
+    Ok(code)
+}
+#[test]
+fn relocation_boundaries(){
+    use std::collections::BTreeMap;
+    let s=emit_constant_call("fixture",&[1,2]).unwrap();
+    let base=0x1_0000_0000u64;
+    let next=base+(s.relocation_offset+4) as u64;
+    let mut symbols=BTreeMap::new();
+    assert!(resolve_call(&s,base,&symbols).is_err());
+    for d in [i32::MIN,-1,0,1,i32::MAX]{
+        symbols.insert("fixture".into(),(i128::from(next)+i128::from(d)) as u64);
+        let code=resolve_call(&s,base,&symbols).unwrap();
+        assert_eq!(&code[s.relocation_offset..s.relocation_offset+4],&d.to_le_bytes());
+    }
+    symbols.insert("fixture".into(),next+i32::MAX as u64+1);
+    assert!(resolve_call(&s,base,&symbols).is_err());
+    assert!(resolve_call(&s,u64::MAX,&symbols).is_err());
+}
