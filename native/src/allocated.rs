@@ -4,9 +4,11 @@ use crate::{ssa::{Program,Inst},regalloc::{allocate,Location}};
 pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     if p.arity>2 {return Err("unsupported arity");}
     let a=allocate(p,4)?;
-    let frame=((a.spill_slots+1)*8) as u32;
-    let mut b=vec![0x48,0x81,0xec]; b.extend(frame.to_le_bytes());
-    b.extend([0x48,0x89,0x94,0x24]);b.extend((frame-8).to_le_bytes());
+    let save_arg=p.arity==2 && p.code.iter().any(|op|matches!(op,Inst::Div(..)));
+    let frame=((a.spill_slots+usize::from(save_arg))*8) as u32;
+    let mut b=Vec::new();
+    if frame!=0 {b.extend([0x48,0x81,0xec]);b.extend(frame.to_le_bytes());}
+    if save_arg {b.extend([0x48,0x89,0x94,0x24]);b.extend((frame-8).to_le_bytes());}
     let facts=crate::range::analyze(p)?;
     let mut fixups=Vec::new();
     let mut zero_fixups=Vec::new();
@@ -19,7 +21,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     for (i,op) in p.code.iter().enumerate() {
         match *op {
             Inst::Const(v)=>{b.extend([0x48,0xb8]);b.extend(v.to_le_bytes());}
-            Inst::Arg(n)=>match n {0=>b.extend([0x48,0x89,0xf0]),1=>{b.extend([0x48,0x8b,0x84,0x24]);b.extend((frame-8).to_le_bytes());},_=>return Err("argument")},
+            Inst::Arg(n)=>match n {0=>b.extend([0x48,0x89,0xf0]),1=>{if save_arg {b.extend([0x48,0x8b,0x84,0x24]);b.extend((frame-8).to_le_bytes());}else{b.extend([0x48,0x89,0xd0]);}},_=>return Err("argument")},
             Inst::Add(x,y)|Inst::Sub(x,y)|Inst::Mul(x,y)=>{
                 transfer(&mut b,a.locations[x],false);
                 match a.locations[y] {
@@ -59,10 +61,12 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
         transfer(&mut b,a.locations[i],true);
     }
     transfer(&mut b,a.locations[p.result],false);
-    b.extend([0x48,0x89,0x07,0x31,0xc0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    b.extend([0x48,0x89,0x07,0x31,0xc0]);
+    fn finish(b:&mut Vec<u8>,frame:u32){if frame!=0{b.extend([0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());}b.push(0xc3);}
+    finish(&mut b,frame);
     let fail=b.len();
-    b.extend([0xb8,1,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
-    let zero=b.len(); b.extend([0xb8,2,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    b.extend([0xb8,1,0,0,0]);finish(&mut b,frame);
+    let zero=b.len(); b.extend([0xb8,2,0,0,0]);finish(&mut b,frame);
     for pos in zero_fixups {let d=i32::try_from(zero as i64-pos as i64-4).map_err(|_|"branch range")?;b[pos..pos+4].copy_from_slice(&d.to_le_bytes());}
     for pos in fixups {let d=i32::try_from(fail as i64-pos as i64-4).map_err(|_|"branch range")?;b[pos..pos+4].copy_from_slice(&d.to_le_bytes());}
     Ok(b)
@@ -71,7 +75,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
 fn register_path() {
     let p=Program{arity:2,code:vec![Inst::Arg(0),Inst::Arg(1),Inst::Add(0,1)],result:2};
     let b=compile(&p).unwrap();
-    assert_eq!(&b[..7], &[0x48,0x81,0xec,8,0,0,0]);
+    assert_eq!(&b[..3], &[0x48,0x89,0xf0]);
     assert!(!b.is_empty());
 }
 
