@@ -1,0 +1,3 @@
+# RFC 0003 — module edits
+Status: experimental.
+Module revisions hash validated, sorted-key compact ASCII JSON with a separate domain prefix. Declaration order remains significant. A body edit targets a function name and expected base revision, preserving its signature. All declarations and entry are type-checked without execution before returning a new revision. The original is not mutated. Names are temporary logical selectors, not stable identities across renames. Concurrent storage, merge, authenticated provenance, and resource-bounded decoding are not implemented. Cross-language canonical test vectors are required before stabilization.
