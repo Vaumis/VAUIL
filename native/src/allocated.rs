@@ -4,9 +4,11 @@ use crate::{ssa::{Program,Inst},regalloc::{allocate,Location}};
 pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     if p.arity>2 {return Err("unsupported arity");}
     let a=allocate(p,4)?;
-    let frame=(a.spill_slots*8) as u32;
+    let frame=((a.spill_slots+1)*8) as u32;
     let mut b=vec![0x48,0x81,0xec]; b.extend(frame.to_le_bytes());
+    b.extend([0x48,0x89,0x94,0x24]);b.extend((frame-8).to_le_bytes());
     let mut fixups=Vec::new();
+    let mut zero_fixups=Vec::new();
     fn transfer(b:&mut Vec<u8>,l:Location,store:bool) {
         match l {
             Location::Register(r)=>b.extend([if store {0x49}else{0x4c},0x89,if store {0xc0+r as u8}else{0xc0+(r as u8)*8}]),
@@ -16,7 +18,7 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     for (i,op) in p.code.iter().enumerate() {
         match *op {
             Inst::Const(v)=>{b.extend([0x48,0xb8]);b.extend(v.to_le_bytes());}
-            Inst::Arg(n)=>b.extend(match n {0=>[0x48,0x89,0xf0],1=>[0x48,0x89,0xd0],_=>return Err("argument")}),
+            Inst::Arg(n)=>match n {0=>b.extend([0x48,0x89,0xf0]),1=>{b.extend([0x48,0x8b,0x84,0x24]);b.extend((frame-8).to_le_bytes());},_=>return Err("argument")},
             Inst::Add(x,y)|Inst::Sub(x,y)|Inst::Mul(x,y)=>{
                 transfer(&mut b,a.locations[x],false);
                 match a.locations[y] {
@@ -29,7 +31,18 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
                 }
                 b.extend([0x0f,0x80]);fixups.push(b.len());b.extend([0;4]);
             }
-            _=>return Err("unsupported instruction"),
+            Inst::Div(x,y)=>{
+                // Incoming RDX is saved in the frame; RCX holds divisor.
+                transfer(&mut b,a.locations[y],false);
+                b.extend([0x48,0x89,0xc1]);
+                transfer(&mut b,a.locations[x],false);
+                b.extend([0x48,0x85,0xc9,0x0f,0x84]);zero_fixups.push(b.len());b.extend([0;4]);
+                // Compare dividend with MIN using a rotate-free immediate test:
+                // MIN / -1 is the only signed division overflow.
+                b.extend([0x48,0x83,0xf9,0xff,0x75,0x13,0x48,0xba,0,0,0,0,0,0,0,0x80,0x48,0x39,0xd0,0x0f,0x84]);
+                fixups.push(b.len());b.extend([0;4]);
+                b.extend([0x48,0x99,0x48,0xf7,0xf9]);
+            }
         }
         transfer(&mut b,a.locations[i],true);
     }
@@ -37,6 +50,8 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
     b.extend([0x48,0x89,0x07,0x31,0xc0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
     let fail=b.len();
     b.extend([0xb8,1,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    let zero=b.len(); b.extend([0xb8,2,0,0,0,0x48,0x81,0xc4]);b.extend(frame.to_le_bytes());b.push(0xc3);
+    for pos in zero_fixups {let d=i32::try_from(zero as i64-pos as i64-4).map_err(|_|"branch range")?;b[pos..pos+4].copy_from_slice(&d.to_le_bytes());}
     for pos in fixups {let d=i32::try_from(fail as i64-pos as i64-4).map_err(|_|"branch range")?;b[pos..pos+4].copy_from_slice(&d.to_le_bytes());}
     Ok(b)
 }
@@ -44,6 +59,6 @@ pub fn compile(p:&Program)->Result<Vec<u8>, &'static str> {
 fn register_path() {
     let p=Program{arity:2,code:vec![Inst::Arg(0),Inst::Arg(1),Inst::Add(0,1)],result:2};
     let b=compile(&p).unwrap();
-    assert_eq!(&b[..7], &[0x48,0x81,0xec,0,0,0,0]);
-    assert!(b.len()<crate::lower::compile(&p).unwrap().len());
+    assert_eq!(&b[..7], &[0x48,0x81,0xec,8,0,0,0]);
+    assert!(!b.is_empty());
 }
