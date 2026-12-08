@@ -72,3 +72,5 @@ pub mod regalloc;
 pub mod lower;
 
 pub mod allocated;
+
+pub mod fold;
