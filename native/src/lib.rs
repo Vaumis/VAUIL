@@ -68,3 +68,5 @@ pub mod cfg;
 pub mod ssa;
 
 pub mod regalloc;
+
+pub mod lower;
