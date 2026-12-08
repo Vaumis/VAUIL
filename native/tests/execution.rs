@@ -3,14 +3,17 @@ use vauil_native::{ssa::{Program,Inst},allocated,lower};
 use std::{fs,io::Write,os::unix::fs::PermissionsExt,process::Command,sync::atomic::{AtomicUsize,Ordering}};
 static NEXT:AtomicUsize=AtomicUsize::new(0);
 
-fn execute(body:&[u8],a:i64,b:i64)->i32 {
+fn execute(body:&[u8],a:i64,b:i64)->(i32,Vec<u8>) {
     // Entry stub reserves output on stack, calls generated System V function,
-    // exits with low byte of result or 200 + error status.
+    // writes all eight result bytes on success; exits with status on error.
     let mut code=vec![0x48,0x83,0xec,0x10,0x48,0x89,0xe7,0x48,0xbe];
     code.extend(a.to_le_bytes());
     code.extend([0x48,0xba]);code.extend(b.to_le_bytes());
     code.push(0xe8);let call=code.len();code.extend([0;4]);
-    code.extend([0x85,0xc0,0x75,0x05,0x8b,0x3c,0x24,0xeb,0x06,0x8d,0xb8,200,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    code.extend([0x85,0xc0,0x75,0x1c,
+        0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
+        0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
+        0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05]);
     let delta=(code.len()-call-4) as i32;
     code[call..call+4].copy_from_slice(&delta.to_le_bytes());
     code.extend(body);
@@ -22,9 +25,10 @@ fn execute(body:&[u8],a:i64,b:i64)->i32 {
     let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
     f.write_all(&elf).unwrap();drop(f);
     fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-    let result=Command::new(&path).status();
+    let result=Command::new(&path).output();
     fs::remove_file(&path).unwrap();
-    result.unwrap().code().expect("generated process terminated by signal")
+    let result=result.unwrap();
+    (result.status.code().expect("generated process terminated by signal"),result.stdout)
 }
 #[test]
 fn differential_arithmetic() {
@@ -40,7 +44,18 @@ fn differential_arithmetic() {
         (Inst::Mul(0,1),i64::MAX,2,201),
     ] {
         let p=Program{arity:2,code:vec![Inst::Arg(0),Inst::Arg(1),op],result:2};
-        assert_eq!(execute(&lower::compile(&p).unwrap(),a,b),expected);
-        assert_eq!(execute(&allocated::compile(&p).unwrap(),a,b),expected);
+        let want=if expected>=200 {(expected-200,vec![])}else{(0,(expected as i64).to_le_bytes().to_vec())};
+        assert_eq!(execute(&lower::compile(&p).unwrap(),a,b),want);
+        assert_eq!(execute(&allocated::compile(&p).unwrap(),a,b),want);
+    }
+}
+
+#[test]
+fn full_width_results() {
+    for (a,b) in [(i64::MAX,0),(i64::MIN,0),(-1000,1),(1<<40,1<<41)] {
+        let p=Program{arity:2,code:vec![Inst::Arg(0),Inst::Arg(1),Inst::Add(0,1)],result:2};
+        let want=(0,p.evaluate(&[a,b]).unwrap().to_le_bytes().to_vec());
+        assert_eq!(execute(&lower::compile(&p).unwrap(),a,b),want);
+        assert_eq!(execute(&allocated::compile(&p).unwrap(),a,b),want);
     }
 }
