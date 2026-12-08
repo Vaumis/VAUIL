@@ -30,7 +30,7 @@ pub fn eliminate(p:&Program)->Result<Program,&'static str>{
     q.verify()?;Ok(q)
 }
 pub fn optimize(p:&Program)->Result<Program,&'static str>{
-    eliminate(&crate::fold::fold(p)?)
+    eliminate(&crate::cse::deduplicate(&crate::fold::fold(p)?)?)
 }
 #[test]
 fn removes_folded_operands(){
