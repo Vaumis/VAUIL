@@ -108,10 +108,10 @@ def evaluate(node, env=None, funcs=None, fuel=None):
         return checked(-q if (a < 0) != (b < 0) else q)
     return checked(a*b)
 
-def run(node):
+def validate_module(node):
     if not isinstance(node, dict):
         validate(node)
-        return evaluate(node)
+        return {}
     if set(node) != {"functions", "entry"} or not isinstance(node["functions"], list):
         raise Invalid("E_MODULE")
     funcs = {}
@@ -137,7 +137,11 @@ def run(node):
             raise Invalid("E_TYPE")
         funcs[name] = (params, result, body)
     validate(node["entry"], budget=budget, funcs=funcs)
-    return evaluate(node["entry"], funcs=funcs)
+    return funcs
+
+def run(node):
+    funcs = validate_module(node)
+    return evaluate(node["entry"] if isinstance(node, dict) else node, funcs=funcs)
 
 def main():
     try:
