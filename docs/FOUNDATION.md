@@ -23,3 +23,6 @@ Status: pre-alpha research; no implemented language or performance claims yet.
 Do not publish credentials, private infrastructure or customer data. AI-generated contributions require the same review and tests as human contributions. Architectural decisions must be recorded with alternatives, evidence and acceptance criteria.
 
 License proposal: Apache-2.0; repository license must be verified before distribution.
+
+## Mandatory AI communication invariant
+VAUIL must provide a provider-neutral typed semantic communication protocol for AI-to-AI collaboration, independent of model training, transport and commercial services. Deterministic validation, explicit inference effects, host-enforced permissions, provenance, bounded resources and interoperability with existing protocols are mandatory. See RFC 0007. Wire encoding remains experimental.
