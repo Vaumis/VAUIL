@@ -86,3 +86,5 @@ pub mod range;
 pub mod abi;
 
 pub mod object;
+
+pub mod message;
