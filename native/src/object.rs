@@ -103,3 +103,37 @@ fn relocation_fixture(){
     assert_eq!(relocations(&sections,3).unwrap(),vec![Relocation{offset:0,symbol:0,kind:2,addend:-4}]);
     assert!(relocations(&sections,1).is_err());
 }
+
+/// Apply already resolved relocations to a copy. No partial mutation on failure.
+/// Symbol addresses must be supplied by the explicit link manifest.
+pub fn apply_relocations(data:&[u8],base:u64,records:&[Relocation],addresses:&[u64])->Result<Vec<u8>,&'static str>{
+    if data.len()>16*1024*1024 || records.len()>65536{return Err("relocation resource limit");}
+    base.checked_add(data.len() as u64).ok_or("address overflow")?;
+    let mut out=data.to_vec();
+    let mut used=std::collections::BTreeSet::new();
+    for r in records{
+        let s=i128::from(*addresses.get(r.symbol as usize).ok_or("unresolved symbol")?);
+        let p=i128::from(base)+i128::from(r.offset);
+        let v=s+i128::from(r.addend);
+        let bytes=match r.kind{
+            1=>u64::try_from(v).map_err(|_|"absolute relocation overflow")?.to_le_bytes().to_vec(),
+            2|4=>i32::try_from(v-p).map_err(|_|"relative relocation overflow")?.to_le_bytes().to_vec(),
+            _=>return Err("unsupported relocation kind")
+        };
+        let start=usize::try_from(r.offset).map_err(|_|"offset overflow")?;
+        let end=start.checked_add(bytes.len()).ok_or("offset overflow")?;
+        let dest=out.get_mut(start..end).ok_or("relocation outside target")?;
+        for i in start..end{if !used.insert(i){return Err("overlapping relocations");}}
+        dest.copy_from_slice(&bytes);
+    }
+    Ok(out)
+}
+#[test]
+fn checked_relocation_application(){
+    let r=Relocation{offset:0,symbol:0,kind:2,addend:-4};
+    assert_eq!(apply_relocations(&[0;4],0x1000,&[r],&[0x1010]).unwrap(),12i32.to_le_bytes());
+    let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    assert!(apply_relocations(&[0;4],0,&[r],&[1]).is_err());
+    let r=Relocation{offset:0,symbol:0,kind:4,addend:0};
+    assert!(apply_relocations(&[0;4],0,&[r],&[u64::MAX]).is_err());
+}
