@@ -9,7 +9,7 @@ fn slice(b:&[u8],o:u64,n:u64)->Result<&[u8],&'static str>{
     b.get(start..start.checked_add(len).ok_or("offset overflow")?).ok_or("truncated section")
 }
 #[derive(Debug)]
-pub struct Section<'a>{pub name:&'a str,pub kind:u32,pub flags:u64,pub data:&'a [u8],pub link:u32,pub entry_size:u64}
+pub struct Section<'a>{pub name:&'a str,pub kind:u32,pub flags:u64,pub data:&'a [u8],pub link:u32,pub entry_size:u64,pub info:u32}
 pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
     if b.len()>16*1024*1024 || b.len()<64 || &b[..7]!=b"\x7fELF\x02\x01\x01" || number(b,16,2)?!=1 || number(b,18,2)?!=62 || number(b,20,4)?!=1 || number(b,52,2)?!=64{return Err("unsupported ELF object");}
     let off=number(b,40,8)?;
@@ -28,7 +28,7 @@ pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
         let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid name encoding")?;
         let kind=number(h,4,4)? as u32;
         let data=if kind==8{&[][..]}else{slice(b,number(h,24,8)?,number(h,32,8)?)?};
-        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?});
+        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?,info:number(h,44,4)?});
     }
     Ok(result)
 }
@@ -61,10 +61,45 @@ pub fn symbols<'a>(sections:&[Section<'a>],index:usize)->Result<Vec<Symbol<'a>>,
 fn symbol_fixture(){
     let mut entry=[0u8;24];entry[0]=1;entry[4]=0x12;entry[6]=1;entry[16]=4;
     let sections=[
-        Section{name:".strtab",kind:3,flags:0,data:b"\0fixture\0",link:0,entry_size:0},
-        Section{name:".text",kind:1,flags:6,data:&[0;4],link:0,entry_size:0},
-        Section{name:".symtab",kind:2,flags:0,data:&entry,link:0,entry_size:24}
+        Section{name:".strtab",kind:3,flags:0,data:b"\0fixture\0",link:0,entry_size:0,info:0},
+        Section{name:".text",kind:1,flags:6,data:&[0;4],link:0,entry_size:0,info:0},
+        Section{name:".symtab",kind:2,flags:0,data:&entry,link:0,entry_size:24,info:0}
     ];
     assert_eq!(symbols(&sections,2).unwrap(),vec![Symbol{name:"fixture",info:0x12,section:1,value:0,size:4}]);
     assert!(symbols(&sections,1).is_err());
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct Relocation {pub offset:u64,pub symbol:u32,pub kind:u32,pub addend:i64}
+pub fn relocations(sections:&[Section<'_>],index:usize)->Result<Vec<Relocation>,&'static str>{
+    let s=sections.get(index).ok_or("invalid relocation index")?;
+    if s.kind!=4 || s.entry_size!=24 || s.data.len()%24!=0 || s.data.len()/24>65536{return Err("unsupported relocation table");}
+    let syms=symbols(sections,s.link as usize)?;
+    let target=sections.get(s.info as usize).ok_or("invalid relocation target")?;
+    if s.info==0 || target.kind!=1{return Err("unsupported relocation target");}
+    let mut out=Vec::new();
+    for e in s.data.chunks_exact(24){
+        let offset=number(e,0,8)?;
+        let info=number(e,8,8)?;
+        let symbol=(info>>32) as u32;
+        let kind=info as u32;
+        if symbol as usize>=syms.len(){return Err("invalid relocation symbol");}
+        let width=match kind{1=>8,2|4=>4,_=>return Err("unsupported relocation kind")};
+        if offset.checked_add(width).ok_or("relocation overflow")?>target.data.len() as u64{return Err("relocation outside target");}
+        out.push(Relocation{offset,symbol,kind,addend:number(e,16,8)? as i64});
+    }
+    Ok(out)
+}
+#[test]
+fn relocation_fixture(){
+    let sym=[0u8;24];
+    let mut rel=[0u8;24];rel[8]=2;rel[16..24].copy_from_slice(&(-4i64).to_le_bytes());
+    let sections=[
+        Section{name:".strtab",kind:3,flags:0,data:b"\0",link:0,entry_size:0,info:0},
+        Section{name:".text",kind:1,flags:6,data:&[0;4],link:0,entry_size:0,info:0},
+        Section{name:".symtab",kind:2,flags:0,data:&sym,link:0,entry_size:24,info:0},
+        Section{name:".rela.text",kind:4,flags:0,data:&rel,link:2,entry_size:24,info:1}
+    ];
+    assert_eq!(relocations(&sections,3).unwrap(),vec![Relocation{offset:0,symbol:0,kind:2,addend:-4}]);
+    assert!(relocations(&sections,1).is_err());
 }
