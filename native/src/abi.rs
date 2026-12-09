@@ -98,3 +98,29 @@ fn relocation_boundaries(){
     assert!(resolve_call(&s,base,&symbols).is_err());
     assert!(resolve_call(&s,u64::MAX,&symbols).is_err());
 }
+
+/// Minimal single-symbol image linker. The body must obey the declared C ABI.
+/// This does not parse object files or authenticate foreign code.
+pub fn link_body(stub:&CallStub,body:&[u8],base:u64)->Result<Vec<u8>,&'static str>{
+    if body.is_empty() || body.len()>1024*1024 || stub.code.len()>4096{return Err("image size limit");}
+    let target=base.checked_add(stub.code.len() as u64).ok_or("address overflow")?;
+    target.checked_add(body.len() as u64).ok_or("address overflow")?;
+    let mut symbols=std::collections::BTreeMap::new();
+    symbols.insert(stub.symbol.clone(),target);
+    let mut image=resolve_call(stub,base,&symbols)?;
+    image.extend_from_slice(body);
+    Ok(image)
+}
+#[test]
+fn link_single_body(){
+    let stub=emit_constant_call("fixture",&[42]).unwrap();
+    // mov rax,rdi; ret
+    let body=[0x48,0x89,0xf8,0xc3];
+    let image=link_body(&stub,&body,0x400000).unwrap();
+    let off=stub.relocation_offset;
+    let delta=i32::from_le_bytes(image[off..off+4].try_into().unwrap());
+    assert_eq!((off+4) as i64+i64::from(delta),stub.code.len() as i64);
+    assert_eq!(&image[stub.code.len()..],&body);
+    assert!(link_body(&stub,&[],0).is_err());
+    assert!(link_body(&stub,&body,u64::MAX).is_err());
+}
