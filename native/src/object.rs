@@ -9,7 +9,7 @@ fn slice(b:&[u8],o:u64,n:u64)->Result<&[u8],&'static str>{
     b.get(start..start.checked_add(len).ok_or("offset overflow")?).ok_or("truncated section")
 }
 #[derive(Debug)]
-pub struct Section<'a>{pub name:&'a str,pub kind:u32,pub flags:u64,pub data:&'a [u8]}
+pub struct Section<'a>{pub name:&'a str,pub kind:u32,pub flags:u64,pub data:&'a [u8],pub link:u32,pub entry_size:u64}
 pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
     if b.len()>16*1024*1024 || b.len()<64 || &b[..7]!=b"\x7fELF\x02\x01\x01" || number(b,16,2)?!=1 || number(b,18,2)?!=62 || number(b,20,4)?!=1 || number(b,52,2)?!=64{return Err("unsupported ELF object");}
     let off=number(b,40,8)?;
@@ -28,7 +28,7 @@ pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
         let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid name encoding")?;
         let kind=number(h,4,4)? as u32;
         let data=if kind==8{&[][..]}else{slice(b,number(h,24,8)?,number(h,32,8)?)?};
-        result.push(Section{name,kind,flags:number(h,8,8)?,data});
+        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?});
     }
     Ok(result)
 }
@@ -37,4 +37,34 @@ fn rejects_invalid_objects(){
     assert!(sections(&[]).is_err());
     assert!(sections(&crate::elf::exit_executable(0)).is_err());
     for n in 0..64{assert!(sections(&vec![0;n]).is_err());}
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct Symbol<'a>{pub name:&'a str,pub info:u8,pub section:u16,pub value:u64,pub size:u64}
+pub fn symbols<'a>(sections:&[Section<'a>],index:usize)->Result<Vec<Symbol<'a>>,&'static str>{
+    let s=sections.get(index).ok_or("invalid symbol table index")?;
+    if s.kind!=2 || s.entry_size!=24 || s.data.len()%24!=0 || s.data.len()/24>65536{return Err("unsupported symbol table");}
+    let strings=sections.get(s.link as usize).ok_or("invalid symbol strings")?;
+    if strings.kind!=3{return Err("invalid symbol strings");}
+    let mut out=Vec::new();
+    for e in s.data.chunks_exact(24){
+        let tail=strings.data.get(number(e,0,4)? as usize..).ok_or("invalid symbol name")?;
+        let end=tail.iter().position(|x|*x==0).ok_or("unterminated symbol")?;
+        let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid symbol encoding")?;
+        let section=number(e,6,2)? as u16;
+        if section==0xffff || (section<0xff00 && section as usize>=sections.len()){return Err("unsupported symbol section");}
+        out.push(Symbol{name,info:e[4],section,value:number(e,8,8)?,size:number(e,16,8)?});
+    }
+    Ok(out)
+}
+#[test]
+fn symbol_fixture(){
+    let mut entry=[0u8;24];entry[0]=1;entry[4]=0x12;entry[6]=1;entry[16]=4;
+    let sections=[
+        Section{name:".strtab",kind:3,flags:0,data:b"\0fixture\0",link:0,entry_size:0},
+        Section{name:".text",kind:1,flags:6,data:&[0;4],link:0,entry_size:0},
+        Section{name:".symtab",kind:2,flags:0,data:&entry,link:0,entry_size:24}
+    ];
+    assert_eq!(symbols(&sections,2).unwrap(),vec![Symbol{name:"fixture",info:0x12,section:1,value:0,size:4}]);
+    assert!(symbols(&sections,1).is_err());
 }
