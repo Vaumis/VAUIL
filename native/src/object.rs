@@ -106,13 +106,13 @@ fn relocation_fixture(){
 
 /// Apply already resolved relocations to a copy. No partial mutation on failure.
 /// Symbol addresses must be supplied by the explicit link manifest.
-pub fn apply_relocations(data:&[u8],base:u64,records:&[Relocation],addresses:&[u64])->Result<Vec<u8>,&'static str>{
+pub fn apply_relocations(data:&[u8],base:u64,records:&[Relocation],addresses:&[Option<u64>])->Result<Vec<u8>,&'static str>{
     if data.len()>16*1024*1024 || records.len()>65536{return Err("relocation resource limit");}
     base.checked_add(data.len() as u64).ok_or("address overflow")?;
     let mut out=data.to_vec();
     let mut used=std::collections::BTreeSet::new();
     for r in records{
-        let s=i128::from(*addresses.get(r.symbol as usize).ok_or("unresolved symbol")?);
+        let s=i128::from(addresses.get(r.symbol as usize).copied().flatten().ok_or("unresolved symbol")?);
         let p=i128::from(base)+i128::from(r.offset);
         let v=s+i128::from(r.addend);
         let bytes=match r.kind{
@@ -131,9 +131,20 @@ pub fn apply_relocations(data:&[u8],base:u64,records:&[Relocation],addresses:&[u
 #[test]
 fn checked_relocation_application(){
     let r=Relocation{offset:0,symbol:0,kind:2,addend:-4};
-    assert_eq!(apply_relocations(&[0;4],0x1000,&[r],&[0x1010]).unwrap(),12i32.to_le_bytes());
+    assert_eq!(apply_relocations(&[0;4],0x1000,&[r],&[Some(0x1010)]).unwrap(),12i32.to_le_bytes());
     let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
-    assert!(apply_relocations(&[0;4],0,&[r],&[1]).is_err());
+    assert!(apply_relocations(&[0;4],0,&[r],&[Some(1)]).is_err());
     let r=Relocation{offset:0,symbol:0,kind:4,addend:0};
-    assert!(apply_relocations(&[0;4],0,&[r],&[u64::MAX]).is_err());
+    assert!(apply_relocations(&[0;4],0,&[r],&[Some(u64::MAX)]).is_err());
+}
+
+#[test]
+fn unresolved_and_overlap_rejected(){
+    let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    assert!(apply_relocations(&[0;8],0,&[r],&[None]).is_err());
+    let a=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    let b=Relocation{offset:4,symbol:0,kind:2,addend:0};
+    assert!(apply_relocations(&[0;8],0,&[a,b],&[Some(0)]).is_err());
+    let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    assert_eq!(apply_relocations(&[0;8],0,&[r],&[Some(0)]).unwrap(),[0;8]);
 }
