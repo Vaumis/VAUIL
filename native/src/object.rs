@@ -28,7 +28,7 @@ pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
         let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid name encoding")?;
         let kind=number(h,4,4)? as u32;
         let data=if kind==8{&[][..]}else{slice(b,number(h,24,8)?,number(h,32,8)?)?};
-        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?,info:number(h,44,4)?});
+        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?,info:number(h,44,4)? as u32});
     }
     Ok(result)
 }
