@@ -148,3 +148,43 @@ fn unresolved_and_overlap_rejected(){
     let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
     assert_eq!(apply_relocations(&[0;8],0,&[r],&[Some(0)]).unwrap(),[0;8]);
 }
+
+/// Resolve section-relative symbols and explicitly permitted external names.
+/// Unsupported special sections and unplaced sections remain unresolved.
+pub fn resolve_symbols(sections:&[Section<'_>],syms:&[Symbol<'_>],bases:&[Option<u64>],externals:&std::collections::BTreeMap<String,u64>)->Result<Vec<Option<u64>>,&'static str>{
+    if sections.len()>4096 || syms.len()>65536 || bases.len()!=sections.len() || externals.len()>65536{return Err("symbol resolution limit");}
+    let mut out=Vec::with_capacity(syms.len());
+    for s in syms{
+        let address=match s.section{
+            0=>if s.name.is_empty() || s.info>>4!=1 {None}else{externals.get(s.name).copied()},
+            0xff00..=0xffff=>None,
+            n=>{
+                let section=sections.get(n as usize).ok_or("invalid symbol section")?;
+                let end=s.value.checked_add(s.size).ok_or("symbol extent overflow")?;
+                if section.kind!=1 || section.flags&2==0 {None}
+                else if end>section.data.len() as u64{return Err("symbol outside section");}
+                else{match bases[n as usize]{Some(base)=>{base.checked_add(section.data.len() as u64).ok_or("section address overflow")?;Some(base.checked_add(s.value).ok_or("symbol address overflow")?)},None=>None}}
+            }
+        };
+        out.push(address);
+    }
+    Ok(out)
+}
+#[test]
+fn explicit_symbol_resolution(){
+    let sections=[
+        Section{name:"",kind:0,flags:0,data:&[],link:0,entry_size:0,info:0},
+        Section{name:".text",kind:1,flags:6,data:&[0;8],link:0,entry_size:0,info:0}
+    ];
+    let syms=[
+        Symbol{name:"local",info:0x02,section:1,value:2,size:4},
+        Symbol{name:"allowed",info:0x12,section:0,value:0,size:0},
+        Symbol{name:"denied",info:0x12,section:0,value:0,size:0},
+        Symbol{name:"special",info:0x12,section:0xfff1,value:0,size:0}
+    ];
+    let mut ext=std::collections::BTreeMap::new();ext.insert("allowed".to_string(),0);
+    assert_eq!(resolve_symbols(&sections,&syms,&[None,Some(100)],&ext).unwrap(),vec![Some(102),Some(0),None,None]);
+    assert!(resolve_symbols(&sections,&syms,&[None,Some(u64::MAX)],&ext).is_err());
+    let bad=Symbol{name:"bad",info:0x12,section:1,value:7,size:2};
+    assert!(resolve_symbols(&sections,&[bad],&[None,Some(100)],&ext).is_err());
+}
