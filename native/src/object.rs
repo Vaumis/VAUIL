@@ -188,3 +188,47 @@ fn explicit_symbol_resolution(){
     let bad=Symbol{name:"bad",info:0x12,section:1,value:7,size:2};
     assert!(resolve_symbols(&sections,&[bad],&[None,Some(100)],&ext).is_err());
 }
+
+/// Link one placed executable section using a single explicit symbol table.
+/// Reject unsupported relocation formats and mixed symbol tables.
+pub fn link_section(sections:&[Section<'_>],target:usize,bases:&[Option<u64>],externals:&std::collections::BTreeMap<String,u64>)->Result<Vec<u8>,&'static str>{
+    if sections.len()>4096 || bases.len()!=sections.len(){return Err("invalid placement");}
+    let t=sections.get(target).ok_or("invalid target")?;
+    if target==0 || t.kind!=1 || t.flags&6!=6 || t.flags&1!=0{return Err("unsupported executable section");}
+    let base=bases[target].ok_or("unplaced target")?;
+    let mut table=None;
+    let mut records=Vec::new();
+    for (i,s) in sections.iter().enumerate(){
+        if s.info as usize!=target{continue;}
+        if s.kind==9{return Err("unsupported REL table");}
+        if s.kind!=4{continue;}
+        if table.is_some_and(|v|v!=s.link){return Err("mixed symbol tables");}
+        table=Some(s.link);
+        if records.len().checked_add(s.data.len()/24).ok_or("relocation limit")?>65536{return Err("relocation limit");}
+        records.extend(relocations(sections,i)?);
+    }
+    let addresses=match table{
+        Some(i)=>resolve_symbols(sections,&symbols(sections,i as usize)?,bases,externals)?,
+        None=>Vec::new()
+    };
+    apply_relocations(t.data,base,&records,&addresses)
+}
+#[test]
+fn link_section_fixture(){
+    let mut sym=[0u8;48];sym[24]=1;sym[28]=0x12;
+    let mut rel=[0u8;24];rel[0]=1;rel[8]=4;rel[12]=1;
+    rel[16..24].copy_from_slice(&(-4i64).to_le_bytes());
+    let sections=[
+        Section{name:"",kind:0,flags:0,data:&[],link:0,entry_size:0,info:0},
+        Section{name:".text",kind:1,flags:6,data:&[0xe8,0,0,0,0,0xc3],link:0,entry_size:0,info:0},
+        Section{name:".strtab",kind:3,flags:0,data:b"\0callee\0",link:0,entry_size:0,info:0},
+        Section{name:".symtab",kind:2,flags:0,data:&sym,link:2,entry_size:24,info:0},
+        Section{name:".rela.text",kind:4,flags:0,data:&rel,link:3,entry_size:24,info:1}
+    ];
+    let bases=[None,Some(0x1000),None,None,None];
+    let mut ext=std::collections::BTreeMap::new();
+    assert!(link_section(&sections,1,&bases,&ext).is_err());
+    ext.insert("callee".to_string(),0x1010);
+    assert_eq!(link_section(&sections,1,&bases,&ext).unwrap(),[0xe8,11,0,0,0,0xc3]);
+    assert!(link_section(&sections,2,&bases,&ext).is_err());
+}
