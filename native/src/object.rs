@@ -300,3 +300,67 @@ pub fn link_text_objects(
     }
     Ok((image,public))
 }
+
+/// Read a bounded regular Unix ar archive. Only short portable member names
+/// are supported; GNU symbol indexes are ignored, never used for resolution.
+/// Thin archives, long-name tables, BSD extensions and duplicate names fail.
+pub fn archive_members(bytes:&[u8])->Result<std::collections::BTreeMap<&str,&[u8]>,&'static str>{
+    if bytes.len()>32*1024*1024 || !bytes.starts_with(b"!<arch>\n"){return Err("unsupported archive");}
+    let mut members=std::collections::BTreeMap::new();
+    let mut pos=8usize;
+    let mut count=0usize;
+    while pos<bytes.len(){
+        count+=1;
+        if count>4096{return Err("archive member limit");}
+        let header=bytes.get(pos..pos.checked_add(60).ok_or("archive overflow")?).ok_or("truncated archive header")?;
+        if &header[58..60]!=b"`\n"{return Err("invalid archive header");}
+        let name=std::str::from_utf8(&header[..16]).map_err(|_|"invalid archive name")?.trim_end_matches(' ');
+        let size=std::str::from_utf8(&header[48..58]).map_err(|_|"invalid archive size")?.trim_matches(' ');
+        if size.is_empty() || !size.bytes().all(|b|b.is_ascii_digit()){return Err("invalid archive size");}
+        let size:usize=size.parse().map_err(|_|"archive size overflow")?;
+        let start=pos+60;
+        let end=start.checked_add(size).ok_or("archive size overflow")?;
+        let body=bytes.get(start..end).ok_or("truncated archive member")?;
+        pos=end;
+        if size%2!=0{
+            if bytes.get(pos)!=Some(&b'\n'){return Err("invalid archive padding");}
+            pos+=1;
+        }
+        if name=="/" || name=="/SYM64/"{continue;}
+        let name=name.strip_suffix('/').ok_or("unsupported archive member name")?;
+        if name.is_empty() || !name.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'.'|b'_'|b'-')) || name=="." || name==".."{return Err("unsupported archive member name");}
+        if members.insert(name,body).is_some(){return Err("duplicate archive member");}
+    }
+    Ok(members)
+}
+/// Select archive members explicitly, in manifest order. No extraction to disk.
+pub fn link_archive_text(bytes:&[u8],selection:&[&str],base:u64,exports:&[(&str,usize)],imports:&[&[&str]])->Result<(Vec<u8>,std::collections::BTreeMap<String,u64>),&'static str>{
+    if selection.is_empty() || selection.len()>64{return Err("archive selection limit");}
+    let members=archive_members(bytes)?;
+    let mut seen=std::collections::BTreeSet::new();
+    let mut objects=Vec::new();
+    for &name in selection{
+        if !seen.insert(name){return Err("duplicate selected member");}
+        objects.push(*members.get(name).ok_or("missing archive member")?);
+    }
+    link_text_objects(&objects,base,exports,imports)
+}
+#[test]
+fn archive_boundaries(){
+    fn member(name:&str,body:&[u8])->Vec<u8>{
+        let mut b=format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",0,0,0,644,body.len()).into_bytes();
+        b.extend(body);
+        if body.len()%2!=0{b.push(b'\n');}
+        b
+    }
+    let mut b=b"!<arch>\n".to_vec();
+    b.extend(member("foo.o/",b"abc"));
+    assert_eq!(archive_members(&b).unwrap()["foo.o"],b"abc");
+    assert!(archive_members(&b[..b.len()-1]).is_err());
+    let mut duplicate=b.clone();duplicate.extend(member("foo.o/",b"def"));
+    assert!(archive_members(&duplicate).is_err());
+    let mut path=b"!<arch>\n".to_vec();path.extend(member("../bad/",b"x"));
+    assert!(archive_members(&path).is_err());
+    assert!(archive_members(b"!<thin>\n").is_err());
+    assert!(link_archive_text(&b,&["missing.o"],0,&[],&[&[]]).is_err());
+}
