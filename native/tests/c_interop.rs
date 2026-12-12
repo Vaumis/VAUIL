@@ -39,3 +39,39 @@ fn link_real_c_object(){
     fs::set_permissions(&executable,fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(),Some(42));
 }
+
+#[test]
+fn link_two_c_objects(){
+    let dir=std::env::temp_dir().join(format!("vauil-c-multi-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    let mut objects=Vec::new();
+    for (name,src) in [
+        ("caller","extern long callee(long); long fixture(long x){return callee(x)+2;}"),
+        ("callee","long callee(long x){return x*2;}")
+    ]{
+        let source=dir.join(format!("{name}.c"));
+        let obj=dir.join(format!("{name}.o"));
+        fs::write(&source,src).unwrap();
+        assert!(Command::new("cc").args(["-c","-O2","-fno-pic","-fno-pie","-fno-stack-protector","-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"]).arg(&source).arg("-o").arg(&obj).status().unwrap().success());
+        objects.push(fs::read(obj).unwrap());
+    }
+    let inputs=[objects[0].as_slice(),objects[1].as_slice()];
+    let exports=[("fixture",0),("callee",1)];
+    let imports:&[&[&str]]=&[&["callee"],&[]];
+    let mut code=vec![0xbf,20,0,0,0,0xe8,0,0,0,0,0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+    let base=0x400078+code.len() as u64;
+    assert!(object::link_text_objects(&inputs,base,&exports,&[&[],&[]]).is_err());
+    assert!(object::link_text_objects(&inputs,base,&[("fixture",0),("fixture",0)],imports).is_err());
+    let (body,addresses)=object::link_text_objects(&inputs,base,&exports,imports).unwrap();
+    assert_eq!(object::link_text_objects(&inputs,base,&exports,imports).unwrap(),(body.clone(),addresses.clone()));
+    let delta=i32::try_from(addresses["fixture"]-0x400078-10).unwrap();
+    code[6..10].copy_from_slice(&delta.to_le_bytes());
+    code.extend(body);
+    let path=dir.join("linked");
+    fs::write(&path,elf::executable(&code).unwrap()).unwrap();
+    fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
+}
