@@ -232,3 +232,71 @@ fn link_section_fixture(){
     assert_eq!(link_section(&sections,1,&bases,&ext).unwrap(),[0xe8,11,0,0,0,0xc3]);
     assert!(link_section(&sections,2,&bases,&ext).is_err());
 }
+
+/// Restricted static multi-object linker. Each input must contain one .text
+/// section and no other nonempty allocated section. Exports/imports are explicit.
+/// Foreign code is trusted native code, not sandboxed by this linker.
+pub fn link_text_objects(
+    objects:&[&[u8]],base:u64,exports:&[(&str,usize)],imports:&[&[&str]]
+)->Result<(Vec<u8>,std::collections::BTreeMap<String,u64>),&'static str>{
+    use std::collections::{BTreeMap,BTreeSet};
+    if objects.is_empty() || objects.len()>64 || imports.len()!=objects.len() || exports.len()>4096{return Err("object link limit");}
+    let mut total=0usize;
+    let mut parsed=Vec::new();
+    let mut placements=Vec::new();
+    let mut image=Vec::new();
+    for bytes in objects{
+        total=total.checked_add(bytes.len()).ok_or("object size overflow")?;
+        if total>32*1024*1024{return Err("object link limit");}
+        let secs=sections(bytes)?;
+        let mut candidates=secs.iter().enumerate().filter(|(_,s)|s.name==".text");
+        let (target,t)=candidates.next().ok_or("missing text")?;
+        if candidates.next().is_some() || t.kind!=1 || t.flags&7!=6 || t.data.is_empty(){return Err("unsupported text");}
+        let headers=slice(bytes,number(bytes,40,8)?,(secs.len()*64) as u64)?;
+        for (i,s) in secs.iter().enumerate(){
+            let h=&headers[i*64..][..64];
+            if i!=target && s.flags&2!=0 && number(h,32,8)?!=0{return Err("unsupported allocated section");}
+        }
+        let align=number(&headers[target*64..][..64],48,8)?.max(1);
+        if !align.is_power_of_two() || align>4096{return Err("unsupported text alignment");}
+        let cursor=base.checked_add(image.len() as u64).ok_or("address overflow")?;
+        let padding=((align-cursor%align)%align) as usize;
+        let start=image.len().checked_add(padding).ok_or("image overflow")?;
+        let end=start.checked_add(t.data.len()).ok_or("image overflow")?;
+        if end>2*1024*1024{return Err("image limit");}
+        base.checked_add(end as u64).ok_or("address overflow")?;
+        image.resize(end,0xcc);
+        placements.push((target,start,end));
+        parsed.push(secs);
+    }
+    let mut public=BTreeMap::new();
+    for &(name,owner) in exports{
+        if name.is_empty() || name.len()>1024{return Err("invalid export");}
+        let secs=parsed.get(owner).ok_or("invalid export owner")?;
+        let (target,start,end)=placements[owner];
+        let mut tables=secs.iter().enumerate().filter(|(_,s)|s.kind==2);
+        let (table,_)=tables.next().ok_or("missing symbol table")?;
+        if tables.next().is_some(){return Err("multiple symbol tables");}
+        let syms=symbols(secs,table)?;
+        let mut matches=syms.iter().filter(|s|s.name==name && s.info==0x12 && s.section as usize==target);
+        let sym=matches.next().ok_or("missing function export")?;
+        if matches.next().is_some() || sym.size==0 || sym.value.checked_add(sym.size).ok_or("export extent overflow")?>(end-start) as u64{return Err("invalid function export");}
+        let address=base.checked_add(start as u64).and_then(|v|v.checked_add(sym.value)).ok_or("export address overflow")?;
+        if public.insert(name.to_string(),address).is_some(){return Err("duplicate export");}
+    }
+    for (i,secs) in parsed.iter().enumerate(){
+        let (target,start,end)=placements[i];
+        if imports[i].len()>4096{return Err("import limit");}
+        let mut permitted=BTreeMap::new();
+        let mut seen=BTreeSet::new();
+        for &name in imports[i]{
+            if !seen.insert(name){return Err("duplicate import");}
+            permitted.insert(name.to_string(),*public.get(name).ok_or("unknown import")?);
+        }
+        let mut bases=vec![None;secs.len()];
+        bases[target]=Some(base.checked_add(start as u64).ok_or("address overflow")?);
+        let linked=link_section(secs,target,&bases,&permitted)?;
+        image[start..end].copy_from_slice(&linked);
+    }
+    Ok((image,public))
+}
