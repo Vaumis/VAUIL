@@ -28,7 +28,7 @@ pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
         let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid name encoding")?;
         let kind=number(h,4,4)? as u32;
         let data=if kind==8{&[][..]}else{slice(b,number(h,24,8)?,number(h,32,8)?)?};
-        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?,info:number(h,44,4)?});
+        result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?,info:number(h,44,4)? as u32});
     }
     Ok(result)
 }
@@ -102,4 +102,201 @@ fn relocation_fixture(){
     ];
     assert_eq!(relocations(&sections,3).unwrap(),vec![Relocation{offset:0,symbol:0,kind:2,addend:-4}]);
     assert!(relocations(&sections,1).is_err());
+}
+
+/// Apply already resolved relocations to a copy. No partial mutation on failure.
+/// Symbol addresses must be supplied by the explicit link manifest.
+pub fn apply_relocations(data:&[u8],base:u64,records:&[Relocation],addresses:&[Option<u64>])->Result<Vec<u8>,&'static str>{
+    if data.len()>16*1024*1024 || records.len()>65536{return Err("relocation resource limit");}
+    base.checked_add(data.len() as u64).ok_or("address overflow")?;
+    let mut out=data.to_vec();
+    let mut used=std::collections::BTreeSet::new();
+    for r in records{
+        let s=i128::from(addresses.get(r.symbol as usize).copied().flatten().ok_or("unresolved symbol")?);
+        let p=i128::from(base)+i128::from(r.offset);
+        let v=s+i128::from(r.addend);
+        let bytes=match r.kind{
+            1=>u64::try_from(v).map_err(|_|"absolute relocation overflow")?.to_le_bytes().to_vec(),
+            2|4=>i32::try_from(v-p).map_err(|_|"relative relocation overflow")?.to_le_bytes().to_vec(),
+            _=>return Err("unsupported relocation kind")
+        };
+        let start=usize::try_from(r.offset).map_err(|_|"offset overflow")?;
+        let end=start.checked_add(bytes.len()).ok_or("offset overflow")?;
+        let dest=out.get_mut(start..end).ok_or("relocation outside target")?;
+        for i in start..end{if !used.insert(i){return Err("overlapping relocations");}}
+        dest.copy_from_slice(&bytes);
+    }
+    Ok(out)
+}
+#[test]
+fn checked_relocation_application(){
+    let r=Relocation{offset:0,symbol:0,kind:2,addend:-4};
+    assert_eq!(apply_relocations(&[0;4],0x1000,&[r],&[Some(0x1010)]).unwrap(),12i32.to_le_bytes());
+    let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    assert!(apply_relocations(&[0;4],0,&[r],&[Some(1)]).is_err());
+    let r=Relocation{offset:0,symbol:0,kind:4,addend:0};
+    assert!(apply_relocations(&[0;4],0,&[r],&[Some(u64::MAX)]).is_err());
+}
+
+#[test]
+fn unresolved_and_overlap_rejected(){
+    let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    assert!(apply_relocations(&[0;8],0,&[r],&[None]).is_err());
+    let a=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    let b=Relocation{offset:4,symbol:0,kind:2,addend:0};
+    assert!(apply_relocations(&[0;8],0,&[a,b],&[Some(0)]).is_err());
+    let r=Relocation{offset:0,symbol:0,kind:1,addend:0};
+    assert_eq!(apply_relocations(&[0;8],0,&[r],&[Some(0)]).unwrap(),[0;8]);
+}
+
+/// Resolve section-relative symbols and explicitly permitted external names.
+/// Unsupported special sections and unplaced sections remain unresolved.
+pub fn resolve_symbols(sections:&[Section<'_>],syms:&[Symbol<'_>],bases:&[Option<u64>],externals:&std::collections::BTreeMap<String,u64>)->Result<Vec<Option<u64>>,&'static str>{
+    if sections.len()>4096 || syms.len()>65536 || bases.len()!=sections.len() || externals.len()>65536{return Err("symbol resolution limit");}
+    let mut out=Vec::with_capacity(syms.len());
+    for s in syms{
+        let address=match s.section{
+            0=>if s.name.is_empty() || s.info>>4!=1 {None}else{externals.get(s.name).copied()},
+            0xff00..=0xffff=>None,
+            n=>{
+                let section=sections.get(n as usize).ok_or("invalid symbol section")?;
+                let end=s.value.checked_add(s.size).ok_or("symbol extent overflow")?;
+                if section.kind!=1 || section.flags&2==0 {None}
+                else if end>section.data.len() as u64{return Err("symbol outside section");}
+                else{match bases[n as usize]{Some(base)=>{base.checked_add(section.data.len() as u64).ok_or("section address overflow")?;Some(base.checked_add(s.value).ok_or("symbol address overflow")?)},None=>None}}
+            }
+        };
+        out.push(address);
+    }
+    Ok(out)
+}
+#[test]
+fn explicit_symbol_resolution(){
+    let sections=[
+        Section{name:"",kind:0,flags:0,data:&[],link:0,entry_size:0,info:0},
+        Section{name:".text",kind:1,flags:6,data:&[0;8],link:0,entry_size:0,info:0}
+    ];
+    let syms=[
+        Symbol{name:"local",info:0x02,section:1,value:2,size:4},
+        Symbol{name:"allowed",info:0x12,section:0,value:0,size:0},
+        Symbol{name:"denied",info:0x12,section:0,value:0,size:0},
+        Symbol{name:"special",info:0x12,section:0xfff1,value:0,size:0}
+    ];
+    let mut ext=std::collections::BTreeMap::new();ext.insert("allowed".to_string(),0);
+    assert_eq!(resolve_symbols(&sections,&syms,&[None,Some(100)],&ext).unwrap(),vec![Some(102),Some(0),None,None]);
+    assert!(resolve_symbols(&sections,&syms,&[None,Some(u64::MAX)],&ext).is_err());
+    let bad=Symbol{name:"bad",info:0x12,section:1,value:7,size:2};
+    assert!(resolve_symbols(&sections,&[bad],&[None,Some(100)],&ext).is_err());
+}
+
+/// Link one placed executable section using a single explicit symbol table.
+/// Reject unsupported relocation formats and mixed symbol tables.
+pub fn link_section(sections:&[Section<'_>],target:usize,bases:&[Option<u64>],externals:&std::collections::BTreeMap<String,u64>)->Result<Vec<u8>,&'static str>{
+    if sections.len()>4096 || bases.len()!=sections.len(){return Err("invalid placement");}
+    let t=sections.get(target).ok_or("invalid target")?;
+    if target==0 || t.kind!=1 || t.flags&6!=6 || t.flags&1!=0{return Err("unsupported executable section");}
+    let base=bases[target].ok_or("unplaced target")?;
+    let mut table=None;
+    let mut records=Vec::new();
+    for (i,s) in sections.iter().enumerate(){
+        if s.info as usize!=target{continue;}
+        if s.kind==9{return Err("unsupported REL table");}
+        if s.kind!=4{continue;}
+        if table.is_some_and(|v|v!=s.link){return Err("mixed symbol tables");}
+        table=Some(s.link);
+        if records.len().checked_add(s.data.len()/24).ok_or("relocation limit")?>65536{return Err("relocation limit");}
+        records.extend(relocations(sections,i)?);
+    }
+    let addresses=match table{
+        Some(i)=>resolve_symbols(sections,&symbols(sections,i as usize)?,bases,externals)?,
+        None=>Vec::new()
+    };
+    apply_relocations(t.data,base,&records,&addresses)
+}
+#[test]
+fn link_section_fixture(){
+    let mut sym=[0u8;48];sym[24]=1;sym[28]=0x12;
+    let mut rel=[0u8;24];rel[0]=1;rel[8]=4;rel[12]=1;
+    rel[16..24].copy_from_slice(&(-4i64).to_le_bytes());
+    let sections=[
+        Section{name:"",kind:0,flags:0,data:&[],link:0,entry_size:0,info:0},
+        Section{name:".text",kind:1,flags:6,data:&[0xe8,0,0,0,0,0xc3],link:0,entry_size:0,info:0},
+        Section{name:".strtab",kind:3,flags:0,data:b"\0callee\0",link:0,entry_size:0,info:0},
+        Section{name:".symtab",kind:2,flags:0,data:&sym,link:2,entry_size:24,info:0},
+        Section{name:".rela.text",kind:4,flags:0,data:&rel,link:3,entry_size:24,info:1}
+    ];
+    let bases=[None,Some(0x1000),None,None,None];
+    let mut ext=std::collections::BTreeMap::new();
+    assert!(link_section(&sections,1,&bases,&ext).is_err());
+    ext.insert("callee".to_string(),0x1010);
+    assert_eq!(link_section(&sections,1,&bases,&ext).unwrap(),[0xe8,11,0,0,0,0xc3]);
+    assert!(link_section(&sections,2,&bases,&ext).is_err());
+}
+
+/// Restricted static multi-object linker. Each input must contain one .text
+/// section and no other nonempty allocated section. Exports/imports are explicit.
+/// Foreign code is trusted native code, not sandboxed by this linker.
+pub fn link_text_objects(
+    objects:&[&[u8]],base:u64,exports:&[(&str,usize)],imports:&[&[&str]]
+)->Result<(Vec<u8>,std::collections::BTreeMap<String,u64>),&'static str>{
+    use std::collections::{BTreeMap,BTreeSet};
+    if objects.is_empty() || objects.len()>64 || imports.len()!=objects.len() || exports.len()>4096{return Err("object link limit");}
+    let mut total=0usize;
+    let mut parsed=Vec::new();
+    let mut placements=Vec::new();
+    let mut image=Vec::new();
+    for bytes in objects{
+        total=total.checked_add(bytes.len()).ok_or("object size overflow")?;
+        if total>32*1024*1024{return Err("object link limit");}
+        let secs=sections(bytes)?;
+        let mut candidates=secs.iter().enumerate().filter(|(_,s)|s.name==".text");
+        let (target,t)=candidates.next().ok_or("missing text")?;
+        if candidates.next().is_some() || t.kind!=1 || t.flags&7!=6 || t.data.is_empty(){return Err("unsupported text");}
+        let headers=slice(bytes,number(bytes,40,8)?,(secs.len()*64) as u64)?;
+        for (i,s) in secs.iter().enumerate(){
+            let h=&headers[i*64..][..64];
+            if i!=target && s.flags&2!=0 && number(h,32,8)?!=0{return Err("unsupported allocated section");}
+        }
+        let align=number(&headers[target*64..][..64],48,8)?.max(1);
+        if !align.is_power_of_two() || align>4096{return Err("unsupported text alignment");}
+        let cursor=base.checked_add(image.len() as u64).ok_or("address overflow")?;
+        let padding=((align-cursor%align)%align) as usize;
+        let start=image.len().checked_add(padding).ok_or("image overflow")?;
+        let end=start.checked_add(t.data.len()).ok_or("image overflow")?;
+        if end>2*1024*1024{return Err("image limit");}
+        base.checked_add(end as u64).ok_or("address overflow")?;
+        image.resize(end,0xcc);
+        placements.push((target,start,end));
+        parsed.push(secs);
+    }
+    let mut public=BTreeMap::new();
+    for &(name,owner) in exports{
+        if name.is_empty() || name.len()>1024{return Err("invalid export");}
+        let secs=parsed.get(owner).ok_or("invalid export owner")?;
+        let (target,start,end)=placements[owner];
+        let mut tables=secs.iter().enumerate().filter(|(_,s)|s.kind==2);
+        let (table,_)=tables.next().ok_or("missing symbol table")?;
+        if tables.next().is_some(){return Err("multiple symbol tables");}
+        let syms=symbols(secs,table)?;
+        let mut matches=syms.iter().filter(|s|s.name==name && s.info==0x12 && s.section as usize==target);
+        let sym=matches.next().ok_or("missing function export")?;
+        if matches.next().is_some() || sym.size==0 || sym.value.checked_add(sym.size).ok_or("export extent overflow")?>(end-start) as u64{return Err("invalid function export");}
+        let address=base.checked_add(start as u64).and_then(|v|v.checked_add(sym.value)).ok_or("export address overflow")?;
+        if public.insert(name.to_string(),address).is_some(){return Err("duplicate export");}
+    }
+    for (i,secs) in parsed.iter().enumerate(){
+        let (target,start,end)=placements[i];
+        if imports[i].len()>4096{return Err("import limit");}
+        let mut permitted=BTreeMap::new();
+        let mut seen=BTreeSet::new();
+        for &name in imports[i]{
+            if !seen.insert(name){return Err("duplicate import");}
+            permitted.insert(name.to_string(),*public.get(name).ok_or("unknown import")?);
+        }
+        let mut bases=vec![None;secs.len()];
+        bases[target]=Some(base.checked_add(start as u64).ok_or("address overflow")?);
+        let linked=link_section(secs,target,&bases,&permitted)?;
+        image[start..end].copy_from_slice(&linked);
+    }
+    Ok((image,public))
 }
