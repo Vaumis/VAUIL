@@ -67,9 +67,20 @@ fn link_two_c_objects(){
     assert!(object::link_text_objects(&inputs,base,&[("fixture",0),("fixture",0)],imports).is_err());
     let (body,addresses)=object::link_text_objects(&inputs,base,&exports,imports).unwrap();
     assert_eq!(object::link_text_objects(&inputs,base,&exports,imports).unwrap(),(body.clone(),addresses.clone()));
-    let delta=i32::try_from(addresses["fixture"]-0x400078-10).unwrap();
+    // Build an actual static archive as a development fixture. VAUIL reads it
+    // directly and must produce the same image without invoking ar or ld.
+    let archive=dir.join("libfixture.a");
+    assert!(Command::new("ar").arg("rcs").arg(&archive).arg(dir.join("caller.o")).arg(dir.join("callee.o")).status().unwrap().success());
+    let bytes=fs::read(archive).unwrap();
+    let selection=["caller.o","callee.o"];
+    let (archive_body,archive_addresses)=object::link_archive_text(&bytes,&selection,base,&exports,imports).unwrap();
+    assert_eq!(archive_body,body);
+    assert_eq!(archive_addresses,addresses);
+    assert!(object::link_archive_text(&bytes,&["caller.o","caller.o"],base,&exports,imports).is_err());
+    assert!(object::link_archive_text(&bytes,&selection,base,&exports,&[&[],&[]]).is_err());
+    let delta=i32::try_from(archive_addresses["fixture"]-0x400078-10).unwrap();
     code[6..10].copy_from_slice(&delta.to_le_bytes());
-    code.extend(body);
+    code.extend(archive_body);
     let path=dir.join("linked");
     fs::write(&path,elf::executable(&code).unwrap()).unwrap();
     fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
