@@ -23,8 +23,12 @@ pub fn executable(code:&[u8])->Result<Vec<u8>,&'static str>{
 }
 
 #[cfg(all(test,target_os="linux",target_arch="x86_64"))]
+static EXEC_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+#[cfg(all(test,target_os="linux",target_arch="x86_64"))]
 #[test]
 fn execute_generated_elf() {
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
     let p = std::env::temp_dir().join(format!("vauil-elf-{}",std::process::id()));
     let mut opts = fs::OpenOptions::new();
@@ -41,6 +45,7 @@ fn execute_generated_elf() {
 #[cfg(all(test,target_os="linux",target_arch="x86_64"))]
 #[test]
 fn execute_linked_call(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     use std::{fs,io::Write,os::unix::fs::PermissionsExt,process::Command};
     let stub=crate::abi::emit_constant_call("fixture",&[19,23]).unwrap();
     // mov rax,rdi; add rax,rsi; ret
