@@ -86,3 +86,40 @@ fn link_two_c_objects(){
     fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
 }
+
+#[test]
+fn link_real_c_readonly_data(){
+    let dir=std::env::temp_dir().join(format!("vauil-c-rodata-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    let source=dir.join("fixture.c");
+    let obj=dir.join("fixture.o");
+    fs::write(&source,"static const long values[]={19,23}; long fixture(long x){return values[x]+values[x+1];}").unwrap();
+    assert!(Command::new("cc").args(["-c","-O2","-fPIC","-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"])
+        .arg(source).arg("-o").arg(&obj).status().unwrap().success());
+    let bytes=fs::read(obj).unwrap();
+    let secs=object::sections(&bytes).unwrap();
+    let text=secs.iter().position(|s|s.name==".text").unwrap();
+    let ro=secs.iter().position(|s|s.name==".rodata").unwrap();
+    let table=secs.iter().position(|s|s.kind==2).unwrap();
+    let symbols=object::symbols(&secs,table).unwrap();
+    let entry=symbols.iter().find(|s|s.name=="fixture" && s.section as usize==text).unwrap().value;
+    assert!(entry<secs[text].data.len() as u64);
+    let mut code=vec![0xbf,0,0,0,0,0xe8,0,0,0,0,0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+    code.resize(32,0xcc);
+    let layout=elf::segment_layout(code.len()+secs[text].data.len(),secs[ro].data.len(),0,0).unwrap();
+    let text_base=layout.code+code.len() as u64;
+    assert!(object::link_readonly_object(&bytes,text_base,text_base).is_err());
+    assert!(object::link_readonly_object(&bytes,text_base+1,layout.rodata).is_err());
+    let (linked,constants)=object::link_readonly_object(&bytes,text_base,layout.rodata).unwrap();
+    let delta=i32::try_from(text_base+entry-layout.code-10).unwrap();
+    code[6..10].copy_from_slice(&delta.to_le_bytes());
+    code.extend(linked);
+    let path=dir.join("linked");
+    fs::write(&path,elf::segmented_executable(&code,&constants,&[],0).unwrap()).unwrap();
+    fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
+}
