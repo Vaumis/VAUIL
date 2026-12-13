@@ -316,3 +316,64 @@ fn link_split_c_sections(){
         assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
     }
 }
+
+#[test]
+fn link_pic_got_and_sealed_relro(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    use std::os::unix::process::ExitStatusExt;
+    let dir=std::env::temp_dir().join(format!("vauil-c-got-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    let provider=dir.join("provider.c");
+    let caller=dir.join("caller.c");
+    fs::write(&provider,"long value=42; long *const pointer=&value; long plus(long x){return x;}").unwrap();
+    // The mismatch in const qualification is deliberate in probe: it must
+    // not be possible to write the provider's sealed RELRO pointer.
+    fs::write(&caller,"extern long *pointer; extern long plus(long); long fixture(long x){return plus(*pointer+x);} long probe(long x){pointer=0;return x;}").unwrap();
+    let compile=|source:&std::path::Path,obj:&std::path::Path,disable_relax:bool|{
+        let mut cc=Command::new("cc");
+        cc.args(["-c","-O2","-fPIC","-fno-plt","-ffunction-sections","-fdata-sections",
+            "-fno-stack-protector","-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"]);
+        if disable_relax{cc.arg("-Wa,-mrelax-relocations=no");}
+        assert!(cc.arg(source).arg("-o").arg(obj).status().unwrap().success());
+    };
+    let provider_obj=dir.join("provider.o");
+    compile(&provider,&provider_obj,false);
+    let provider_bytes=fs::read(provider_obj).unwrap();
+    assert!(object::sections(&provider_bytes).unwrap().iter().any(|s|s.name.starts_with(".data.rel.ro.") && s.flags==3));
+    let exports=[("fixture",0),("probe",0),("pointer",1),("plus",1)];
+    let imports:&[&[&str]]=&[&["pointer","plus"],&[]];
+    for disable_relax in [false,true]{
+        let caller_obj=dir.join(format!("caller-{disable_relax}.o"));
+        compile(&caller,&caller_obj,disable_relax);
+        let caller_bytes=fs::read(caller_obj).unwrap();
+        let secs=object::sections(&caller_bytes).unwrap();
+        let kinds:Vec<u32>=secs.iter().enumerate().filter(|(_,s)|s.kind==4)
+            .flat_map(|(i,_)|object::relocations(&secs,i).unwrap().into_iter().map(|r|r.kind)).collect();
+        if disable_relax{assert!(kinds.contains(&9));}
+        else{assert!(kinds.contains(&41) && kinds.contains(&42));}
+        let inputs=[caller_bytes.as_slice(),provider_bytes.as_slice()];
+        let stub=vec![0xbf,0,0,0,0,0xe8,0,0,0,0,0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+        assert_eq!(object::link_segmented_objects(&inputs,stub.len(),&exports,&[&["plus"],&[]],"fixture").unwrap_err(),"unresolved GOT symbol");
+        for (entry,expected) in [("fixture",Some(42)),("probe",None)]{
+            let mut image=object::link_segmented_objects(&inputs,stub.len(),&exports,imports,entry).unwrap();
+            assert_eq!(image,object::link_segmented_objects(&inputs,stub.len(),&exports,imports,entry).unwrap());
+            let layout=elf::segment_layout(image.code.len(),image.rodata.len(),image.data.len(),image.bss).unwrap();
+            assert_eq!(image.rodata.len(),24);
+            assert_eq!(&image.rodata[..8],&layout.data.to_le_bytes());
+            assert!(image.rodata[8..].chunks_exact(8).any(|slot|slot==layout.rodata.to_le_bytes()));
+            let mut entry_stub=stub.clone();
+            let delta=i32::try_from(image.entry-layout.code-10).unwrap();
+            entry_stub[6..10].copy_from_slice(&delta.to_le_bytes());
+            image.code[..entry_stub.len()].copy_from_slice(&entry_stub);
+            let path=dir.join(format!("{entry}-{disable_relax}"));
+            fs::write(&path,elf::segmented_executable(&image.code,&image.rodata,&image.data,image.bss).unwrap()).unwrap();
+            fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+            let status=Command::new(path).status().unwrap();
+            if let Some(code)=expected{assert_eq!(status.code(),Some(code));}
+            else{assert_eq!(status.signal(),Some(11));}
+        }
+    }
+}
