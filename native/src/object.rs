@@ -469,13 +469,20 @@ struct SegmentedInput<'a> {
     symbols: Vec<Symbol<'a>>,
 }
 // Classify normal and compiler-split section names, not their contents.
+fn is_relro(name:&str)->bool{
+    name==".data.rel.ro" || name.starts_with(".data.rel.ro.")
+}
 fn segment_slot(name:&str)->Option<usize>{
+    // All static relocations are applied before emission; these bytes are
+    // mapped read-only from first execution, not in the writable segment.
+    if is_relro(name){return Some(1);}
     [".text",".rodata",".data",".bss"].iter().position(|base|
         name==*base || name.strip_prefix(*base).is_some_and(|s|s.starts_with('.') && s.len()>1))
 }
 fn segment_flags_valid(s:&Section<'_>,slot:usize)->bool{
     let (kind,flags)=[(1,6),(1,2),(1,3),(8,3)][slot];
     if s.kind!=kind{return false;}
+    if is_relro(s.name){return slot==1 && s.flags==3;}
     if s.flags==flags{return true;}
     // Retain mergeable read-only entries verbatim: no merging/deduplication.
     if slot!=1 || !matches!(s.flags,0x12|0x32) || s.entry_size==0 ||
@@ -492,6 +499,7 @@ fn split_section_classification(){
     assert_eq!(segment_slot(".text.fixture"),Some(0));
     assert_eq!(segment_slot(".rodata.str1.1"),Some(1));
     assert_eq!(segment_slot(".data.rel.local"),Some(2));
+    assert_eq!(segment_slot(".data.rel.ro.local.pointer"),Some(1));
     assert_eq!(segment_slot(".bss.state"),Some(3));
     assert_eq!(segment_slot(".textual"),None);
     assert_eq!(segment_slot(".text."),None);
@@ -503,6 +511,11 @@ fn split_section_classification(){
     s.flags=0x32;s.data=b"ab";
     assert!(!segment_flags_valid(&s,1));
     s.data=b"a\0";s.entry_size=0;
+    assert!(!segment_flags_valid(&s,1));
+    s.name=".data.rel.ro.pointer";s.flags=3;
+    assert!(segment_flags_valid(&s,1));
+    assert!(!segment_flags_valid(&s,2));
+    s.flags=7;
     assert!(!segment_flags_valid(&s,1));
 }
 
@@ -517,10 +530,6 @@ fn segmented_input(bytes:&[u8])->Result<SegmentedInput<'_>,&'static str>{
         let size=number(h,32,8)?;
         if s.name==".note.GNU-stack" && s.flags&4!=0 {
             return Err("executable stack not supported");
-        }
-        // Do not silently weaken a source section intended to become read-only.
-        if s.name==".data.rel.ro" || s.name.starts_with(".data.rel.ro."){
-            return Err("RELRO section not supported");
         }
         let slot=match segment_slot(s.name){
             Some(slot)=>slot,
