@@ -263,3 +263,56 @@ fn link_segmented_c_archive(){
     fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
 }
+
+#[test]
+fn link_split_c_sections(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dir=std::env::temp_dir().join(format!("vauil-c-split-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    let mut objects=Vec::new();
+    for (name,src,pic) in [
+        ("caller","extern long shared; extern long zero; extern const long delta; __attribute__((noinline)) static long helper(long x){shared+=delta+x;zero+=shared;return zero;} long fixture(long x){return helper(x);}",false),
+        ("data","long shared=19; long zero; const long delta=23;",false),
+        ("strings","static const char *volatile text=\"VAUIL\"; long fixture(long x){return text[x]-44;}",true)
+    ]{
+        let source=dir.join(format!("{name}.c"));
+        let obj=dir.join(format!("{name}.o"));
+        fs::write(&source,src).unwrap();
+        let mut cc=Command::new("cc");
+        cc.args(["-c","-O2","-ffunction-sections","-fdata-sections","-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"]);
+        if pic {cc.arg("-fPIC");}else{cc.args(["-fno-pic","-fno-pie"]);}
+        assert!(cc.arg(source).arg("-o").arg(&obj).status().unwrap().success());
+        objects.push(fs::read(obj).unwrap());
+    }
+    let caller=object::sections(&objects[0]).unwrap();
+    assert!(caller.iter().filter(|s|s.name.starts_with(".text.") && !s.data.is_empty()).count()>=2);
+    let data=object::sections(&objects[1]).unwrap();
+    assert!(!data.iter().any(|s|s.flags&6==6 && !s.data.is_empty()));
+    assert!(data.iter().any(|s|s.name.starts_with(".bss.") && s.kind==8));
+    let strings=object::sections(&objects[2]).unwrap();
+    assert!(strings.iter().any(|s|s.name.starts_with(".rodata.") && s.flags==0x32));
+    let stub=vec![0xbf,0,0,0,0,0xe8,0,0,0,0,0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+    let inputs=[objects[0].as_slice(),objects[1].as_slice()];
+    let exports=[("fixture",0),("shared",1),("zero",1),("delta",1)];
+    let imports:&[&[&str]]=&[&["shared","zero","delta"],&[]];
+    let linked=object::link_segmented_objects(&inputs,stub.len(),&exports,imports,"fixture").unwrap();
+    assert!(object::link_segmented_objects(&inputs,stub.len(),&exports,&[&["shared","delta"],&[]],"fixture").is_err());
+    assert_eq!(linked.bss,8);
+    let string_image=object::link_segmented_object(&objects[2],stub.len(),"fixture").unwrap();
+    assert!(string_image.rodata.windows(6).any(|w|w==b"VAUIL\0"));
+    for (name,mut image) in [("segments",linked),("merged_strings",string_image)]{
+        let mut entry_stub=stub.clone();
+        let layout=elf::segment_layout(image.code.len(),image.rodata.len(),image.data.len(),image.bss).unwrap();
+        let delta=i32::try_from(image.entry-layout.code-10).unwrap();
+        entry_stub[6..10].copy_from_slice(&delta.to_le_bytes());
+        image.code[..entry_stub.len()].copy_from_slice(&entry_stub);
+        let path=dir.join(name);
+        fs::write(&path,elf::segmented_executable(&image.code,&image.rodata,&image.data,image.bss).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
+    }
+}
