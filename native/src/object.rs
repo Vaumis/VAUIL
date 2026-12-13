@@ -454,46 +454,90 @@ pub fn link_segmented_object(bytes:&[u8],prefix:usize,entry:&str)
     link_segmented_objects(&[bytes],prefix,&[(entry,0)],&[&[]],entry)
 }
 
-type Part = (usize,usize,usize); // section index, length, alignment
+struct SegmentPart {
+    section: usize,
+    size: usize,
+    align: usize,
+    slot: usize,
+    offset: usize,
+}
 struct SegmentedInput<'a> {
     sections: Vec<Section<'a>>,
-    parts: [Option<Part>;4],
+    parts: Vec<SegmentPart>,
+    part_lookup: Vec<Option<usize>>,
     table: usize,
     symbols: Vec<Symbol<'a>>,
-    offsets: [Option<usize>;4],
+}
+// Classify normal and compiler-split section names, not their contents.
+fn segment_slot(name:&str)->Option<usize>{
+    [".text",".rodata",".data",".bss"].iter().position(|base|
+        name==*base || name.strip_prefix(*base).is_some_and(|s|s.starts_with('.') && s.len()>1))
+}
+fn segment_flags_valid(s:&Section<'_>,slot:usize)->bool{
+    let (kind,flags)=[(1,6),(1,2),(1,3),(8,3)][slot];
+    if s.kind!=kind{return false;}
+    if s.flags==flags{return true;}
+    // Retain mergeable read-only entries verbatim: no merging/deduplication.
+    if slot!=1 || !matches!(s.flags,0x12|0x32) || s.entry_size==0 ||
+        s.entry_size>4096 || (s.data.len() as u64)%s.entry_size!=0{return false;}
+    if s.flags&0x20!=0{
+        let width=s.entry_size as usize;
+        if !matches!(width,1|2|4){return false;}
+        if !s.data.is_empty() && !s.data.ends_with(&[0;4][..width]){return false;}
+    }
+    true
+}
+#[test]
+fn split_section_classification(){
+    assert_eq!(segment_slot(".text.fixture"),Some(0));
+    assert_eq!(segment_slot(".rodata.str1.1"),Some(1));
+    assert_eq!(segment_slot(".data.rel.local"),Some(2));
+    assert_eq!(segment_slot(".bss.state"),Some(3));
+    assert_eq!(segment_slot(".textual"),None);
+    assert_eq!(segment_slot(".text."),None);
+    assert_eq!(segment_slot(".tdata"),None);
+    let mut s=Section{name:".rodata.str1.1",kind:1,flags:0x32,data:b"a\0",link:0,entry_size:1,info:0};
+    assert!(segment_flags_valid(&s,1));
+    s.flags|=1;
+    assert!(!segment_flags_valid(&s,1));
+    s.flags=0x32;s.data=b"ab";
+    assert!(!segment_flags_valid(&s,1));
+    s.data=b"a\0";s.entry_size=0;
+    assert!(!segment_flags_valid(&s,1));
 }
 
 fn segmented_input(bytes:&[u8])->Result<SegmentedInput<'_>,&'static str>{
     const LIMIT:usize=2*1024*1024;
     let secs=sections(bytes)?;
     let headers=slice(bytes,number(bytes,40,8)?,(secs.len()*64) as u64)?;
-    let mut parts:[Option<Part>;4]=[None;4];
+    let mut parts=Vec::new();
+    let mut part_lookup=vec![None;secs.len()];
     for (i,s) in secs.iter().enumerate(){
         let h=&headers[i*64..][..64];
         let size=number(h,32,8)?;
         if s.name==".note.GNU-stack" && s.flags&4!=0 {
             return Err("executable stack not supported");
         }
-        let slot=match s.name{
-            ".text"=>0,".rodata"=>1,".data"=>2,".bss"=>3,
-            _=>{if s.flags&2!=0 && size!=0{return Err("unsupported allocated section");}continue;}
+        let slot=match segment_slot(s.name){
+            Some(slot)=>slot,
+            None=>{if s.flags&2!=0 && size!=0{return Err("unsupported allocated section");}continue;}
         };
-        let (kind,flags)=[(1,6),(1,2),(1,3),(8,3)][slot];
-        if parts[slot].is_some() || s.kind!=kind || s.flags!=flags {
-            return Err("unsupported or duplicate segment");
-        }
+        if !segment_flags_valid(s,slot){return Err("unsupported segment");}
         let align=number(h,48,8)?.max(1);
         if size>LIMIT as u64 || align>4096 || !align.is_power_of_two(){
             return Err("unsupported segment size or alignment");
         }
-        parts[slot]=Some((i,size as usize,align as usize));
+        if size!=0{
+            part_lookup[i]=Some(parts.len());
+            parts.push(SegmentPart{section:i,size:size as usize,align:align as usize,slot,offset:0});
+        }
     }
-    if !parts[0].is_some_and(|(_,size,_)|size!=0){return Err("missing or empty text");}
+    if parts.is_empty(){return Err("no allocated content");}
     let mut tables=secs.iter().enumerate().filter(|(_,s)|s.kind==2);
     let (table,_)=tables.next().ok_or("missing symbol table")?;
     if tables.next().is_some(){return Err("multiple symbol tables");}
     let syms=symbols(&secs,table)?;
-    Ok(SegmentedInput{sections:secs,parts,table,symbols:syms,offsets:[None;4]})
+    Ok(SegmentedInput{sections:secs,parts,part_lookup,table,symbols:syms})
 }
 
 fn place_segment(cursor:usize,origin:u64,size:usize,align:usize)->Result<(usize,usize),&'static str>{
@@ -533,20 +577,18 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
     let code_base=crate::elf::segment_layout(1,0,0,0)?.code;
     let mut lengths=[prefix,0,0,0];
     for input in &mut parsed{
-        for slot in 0..4{
-            if let Some((_,size,align))=input.parts[slot]{
-                if size==0{continue;}
-                // Non-code sections start on aligned pages; BSS starts after
-                // initialized data padded to the largest BSS alignment.
-                let origin=if slot==0{code_base}else{0};
-                let (start,end)=place_segment(lengths[slot],origin,size,align)?;
-                input.offsets[slot]=Some(start);
-                lengths[slot]=end;
-            }
+        for part in &mut input.parts{
+            let slot=part.slot;
+            // Non-code segments start on aligned pages; BSS follows data
+            // padded to the largest BSS alignment.
+            let origin=if slot==0{code_base}else{0};
+            let (start,end)=place_segment(lengths[slot],origin,part.size,part.align)?;
+            part.offset=start;
+            lengths[slot]=end;
         }
     }
-    let bss_align=parsed.iter().filter_map(|p|p.parts[3])
-        .filter(|&(_,size,_)|size!=0).map(|(_,_,align)|align).max().unwrap_or(1);
+    let bss_align=parsed.iter().flat_map(|p|p.parts.iter())
+        .filter(|p|p.slot==3).map(|p|p.align).max().unwrap_or(1);
     let (_,padded_data)=place_segment(lengths[2],0,0,bss_align)?;
     lengths[2]=padded_data;
     let layout=crate::elf::segment_layout(lengths[0],lengths[1],lengths[2],lengths[3])?;
@@ -554,10 +596,8 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
     let mut addresses=Vec::with_capacity(parsed.len());
     for input in &parsed{
         let mut locations=vec![None;input.sections.len()];
-        for slot in 0..4{
-            if let (Some((index,size,_)),Some(offset))=(input.parts[slot],input.offsets[slot]){
-                locations[index]=Some((origins[slot]+offset as u64,size));
-            }
+        for part in &input.parts{
+            locations[part.section]=Some((origins[part.slot]+part.offset as u64,part.size));
         }
         let mut values=Vec::with_capacity(input.symbols.len());
         for s in &input.symbols{
@@ -581,8 +621,8 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
             s.name==name && matches!(s.info,0x11|0x12) && s.size!=0 && s.section!=0);
         let (index,s)=defs.next().ok_or("missing export")?;
         if defs.next().is_some(){return Err("ambiguous export");}
-        let slot=(0..4).find(|&slot|p.parts[slot].is_some_and(|(i,_,_)|i==s.section as usize))
-            .ok_or("unsupported export section")?;
+        let part=p.part_lookup.get(s.section as usize).copied().flatten().ok_or("unsupported export section")?;
+        let slot=p.parts[part].slot;
         let kind=s.info&15;
         if (kind==2)!=(slot==0){return Err("export type mismatch");}
         let address=addresses[owner][index].ok_or("unplaced export")?;
@@ -608,13 +648,13 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
     let mut images=[vec![0xcc;lengths[0]],vec![0;lengths[1]],vec![0;lengths[2]]];
     let mut relocation_count=0usize;
     for (owner,p) in parsed.iter().enumerate(){
-        let mut records:[Vec<Relocation>;3]=std::array::from_fn(|_|Vec::new());
+        let mut records:Vec<Vec<Relocation>>=(0..p.parts.len()).map(|_|Vec::new()).collect();
         for (i,s) in p.sections.iter().enumerate(){
             if s.kind!=4 && s.kind!=9{continue;}
             if s.kind!=4 || s.link as usize!=p.table{return Err("unsupported relocation table");}
             let target=s.info as usize;
-            let slot=(0..3).find(|&slot|p.parts[slot].is_some_and(|(index,size,_)|
-                index==target && size!=0)).ok_or("unsupported relocation target")?;
+            let part=p.part_lookup.get(target).copied().flatten().ok_or("unsupported relocation target")?;
+            if p.parts[part].slot==3{return Err("unsupported BSS relocation target");}
             relocation_count=relocation_count.checked_add(s.data.len()/24).ok_or("relocation limit")?;
             if relocation_count>65536{return Err("relocation limit");}
             let rels=relocations_with_count(&p.sections,i,p.symbols.len())?;
@@ -625,14 +665,15 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
                     return Err("call import is not a function");
                 }
             }
-            records[slot].extend(rels);
+            records[part].extend(rels);
         }
-        for slot in 0..3{
-            if let (Some((index,size,_)),Some(offset))=(p.parts[slot],p.offsets[slot]){
-                let linked=apply_relocations(p.sections[index].data,origins[slot]+offset as u64,
-                    &records[slot],&addresses[owner])?;
-                images[slot][offset..offset+size].copy_from_slice(&linked);
-            }
+        for (index,part) in p.parts.iter().enumerate(){
+            let slot=part.slot;
+            if slot==3{continue;}
+            let offset=part.offset;
+            let linked=apply_relocations(p.sections[part.section].data,origins[slot]+offset as u64,
+                &records[index],&addresses[owner])?;
+            images[slot][offset..offset+part.size].copy_from_slice(&linked);
         }
     }
     let [code,rodata,data]=images;
