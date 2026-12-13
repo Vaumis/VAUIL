@@ -415,3 +415,123 @@ pub fn link_readonly_object(bytes:&[u8],text_base:u64,rodata_base:u64)
     let linked=link_section(&secs,text,&bases,&std::collections::BTreeMap::new())?;
     Ok((linked,r.data.to_vec()))
 }
+
+/// A linked single-object image. The caller replaces the reserved prefix
+/// bytes in code with a trusted entry stub before ELF emission.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SegmentedObject {
+    pub code: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub bss: usize,
+    pub entry: u64,
+}
+
+/// Link one ELF64 x86-64 object with ordinary .text/.rodata/.data/.bss.
+/// No undefined-symbol resolution, TLS, GOT, dynamic linking or sandbox.
+/// Each allocated section must have the expected type and permissions.
+pub fn link_segmented_object(bytes:&[u8],prefix:usize,entry:&str)
+    ->Result<SegmentedObject,&'static str>
+{
+    const LIMIT:usize=2*1024*1024;
+    if prefix==0 || prefix>4096 || entry.is_empty() || entry.len()>1024 {
+        return Err("invalid entry manifest");
+    }
+    let secs=sections(bytes)?;
+    let headers=slice(bytes,number(bytes,40,8)?,(secs.len()*64) as u64)?;
+    // Slots are text, rodata, data and bss, respectively.
+    let mut parts:[Option<(usize,usize,usize)>;4]=[None;4];
+    for (i,s) in secs.iter().enumerate() {
+        let h=&headers[i*64..][..64];
+        let size=number(h,32,8)?;
+        if s.name==".note.GNU-stack" && s.flags&4!=0 {
+            return Err("executable stack not supported");
+        }
+        let slot=match s.name {
+            ".text"=>0, ".rodata"=>1, ".data"=>2, ".bss"=>3,
+            _=>{
+                if s.flags&2!=0 && size!=0 {return Err("unsupported allocated section");}
+                continue;
+            }
+        };
+        let (kind,flags)=[(1,6),(1,2),(1,3),(8,3)][slot];
+        if parts[slot].is_some() || s.kind!=kind || s.flags!=flags {
+            return Err("unsupported or duplicate segment");
+        }
+        let align=number(h,48,8)?.max(1);
+        if size>LIMIT as u64 || align>4096 || !align.is_power_of_two() {
+            return Err("unsupported segment size or alignment");
+        }
+        parts[slot]=Some((i,size as usize,align as usize));
+    }
+    let (text,text_len,text_align)=parts[0].ok_or("missing text")?;
+    if text_len==0 {return Err("empty text");}
+    let (_,ro_len,_)=parts[1].unwrap_or((0,0,1));
+    let (_,data_len,_)=parts[2].unwrap_or((0,0,1));
+    let (_,bss_len,bss_align)=parts[3].unwrap_or((0,0,1));
+    // The ELF emitter places both data segments on page boundaries. Align
+    // code after the reserved stub; pad initialized data before BSS.
+    let code_base=crate::elf::segment_layout(1,0,0,0)?.code;
+    let cursor=code_base+prefix as u64;
+    let text_offset=prefix+((text_align as u64-cursor%text_align as u64)%text_align as u64) as usize;
+    let padded_data=if bss_len==0 {data_len} else {(data_len+bss_align-1)&!(bss_align-1)};
+    let layout=crate::elf::segment_layout(text_offset+text_len,ro_len,padded_data,bss_len)?;
+    let mut bases=vec![None;secs.len()];
+    let mut sizes=vec![0usize;secs.len()];
+    for (slot,base) in [(0,layout.code+text_offset as u64),(1,layout.rodata),
+        (2,layout.data),(3,layout.bss)] {
+        if let Some((index,size,_))=parts[slot] {
+            if size!=0 {
+                bases[index]=Some(base);
+                sizes[index]=size;
+            }
+        }
+    }
+    let mut tables=secs.iter().enumerate().filter(|(_,s)|s.kind==2);
+    let (table,_)=tables.next().ok_or("missing symbol table")?;
+    if tables.next().is_some() {return Err("multiple symbol tables");}
+    let syms=symbols(&secs,table)?;
+    let mut addresses=Vec::with_capacity(syms.len());
+    for s in &syms {
+        let index=s.section as usize;
+        let address=if let Some(base)=bases.get(index).copied().flatten() {
+            if !matches!(s.info&15,0..=3) {return Err("unsupported placed symbol type");}
+            if s.value.checked_add(s.size).ok_or("symbol extent overflow")?>sizes[index] as u64 {
+                return Err("symbol outside segment");
+            }
+            Some(base.checked_add(s.value).ok_or("symbol address overflow")?)
+        } else {None};
+        addresses.push(address);
+    }
+    let mut entries=syms.iter().enumerate().filter(|(_,s)|
+        s.name==entry && s.info==0x12 && s.section as usize==text && s.size!=0);
+    let (entry_index,_)=entries.next().ok_or("missing function entry")?;
+    if entries.next().is_some() {return Err("ambiguous entry");}
+    let entry=addresses[entry_index].ok_or("unplaced entry")?;
+    let mut records:[Vec<Relocation>;3]=std::array::from_fn(|_|Vec::new());
+    for (i,s) in secs.iter().enumerate() {
+        if s.kind!=4 && s.kind!=9 {continue;}
+        if s.kind!=4 || s.link as usize!=table {return Err("unsupported relocation table");}
+        let target=s.info as usize;
+        let slot=(0..3).find(|&slot|parts[slot].is_some_and(|(index,size,_)|
+            index==target && size!=0)).ok_or("unsupported relocation target")?;
+        if records[slot].len().checked_add(s.data.len()/24).ok_or("relocation limit")?>65536 {
+            return Err("relocation limit");
+        }
+        records[slot].extend(relocations(&secs,i)?);
+    }
+    let linked=|slot:usize|->Result<Vec<u8>,&'static str>{
+        match parts[slot] {
+            Some((index,size,_)) if size!=0 =>
+                apply_relocations(secs[index].data,bases[index].ok_or("unplaced segment")?,
+                    &records[slot],&addresses),
+            _=>Ok(Vec::new()),
+        }
+    };
+    let mut code=vec![0xcc;text_offset];
+    code.extend(linked(0)?);
+    let rodata=linked(1)?;
+    let mut data=linked(2)?;
+    data.resize(padded_data,0);
+    Ok(SegmentedObject{code,rodata,data,bss:bss_len,entry})
+}
