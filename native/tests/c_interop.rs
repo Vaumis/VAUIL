@@ -212,3 +212,54 @@ fn link_real_c_data_pointer(){
         assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
     }
 }
+
+#[test]
+fn link_segmented_c_archive(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dir=std::env::temp_dir().join(format!("vauil-c-segmented-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    let mut objects=Vec::new();
+    for (name,src) in [
+        ("caller","extern long step(long); extern long shared; static long *volatile ptr=&shared; long fixture(long x){return step(x)+*ptr;}"),
+        ("callee","long shared=10; static long state; long step(long x){state+=x; shared+=state; return shared;}")
+    ]{
+        let source=dir.join(format!("{name}.c"));
+        let obj=dir.join(format!("{name}.o"));
+        fs::write(&source,src).unwrap();
+        assert!(Command::new("cc").args(["-c","-O2","-fno-pic","-fno-pie","-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"])
+            .arg(source).arg("-o").arg(&obj).status().unwrap().success());
+        objects.push(fs::read(obj).unwrap());
+    }
+    let inputs=[objects[0].as_slice(),objects[1].as_slice()];
+    let exports=[("fixture",0),("step",1),("shared",1)];
+    let imports:&[&[&str]]=&[&["step","shared"],&[]];
+    let mut stub=vec![0xbf,11,0,0,0,0xe8,0,0,0,0,0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+    let prefix=stub.len();
+    assert!(object::link_segmented_objects(&inputs,prefix,&exports,&[&["step"],&[]],"fixture").is_err());
+    assert!(object::link_segmented_objects(&inputs,prefix,&exports,&[&["shared"],&[]],"fixture").is_err());
+    assert!(object::link_segmented_objects(&inputs,prefix,&exports,&[&["step","shared","shared"],&[]],"fixture").is_err());
+    assert!(object::link_segmented_objects(&inputs,prefix,&[("fixture",0),("step",1),("step",1)],imports,"fixture").is_err());
+    assert!(object::link_segmented_objects(&inputs,prefix,&exports,imports,"shared").is_err());
+    let direct=object::link_segmented_objects(&inputs,prefix,&exports,imports,"fixture").unwrap();
+    assert_eq!(object::link_segmented_objects(&inputs,prefix,&exports,imports,"fixture").unwrap(),direct);
+    assert_eq!(direct.bss,8);
+    let archive=dir.join("libfixture.a");
+    assert!(Command::new("ar").arg("rcs").arg(&archive)
+        .arg(dir.join("caller.o")).arg(dir.join("callee.o")).status().unwrap().success());
+    let bytes=fs::read(archive).unwrap();
+    assert!(object::link_segmented_archive(&bytes,&["caller.o","caller.o"],prefix,&exports,imports,"fixture").is_err());
+    let mut image=object::link_segmented_archive(&bytes,&["caller.o","callee.o"],prefix,&exports,imports,"fixture").unwrap();
+    assert_eq!(image,direct);
+    let layout=elf::segment_layout(image.code.len(),image.rodata.len(),image.data.len(),image.bss).unwrap();
+    let delta=i32::try_from(image.entry-layout.code-10).unwrap();
+    stub[6..10].copy_from_slice(&delta.to_le_bytes());
+    image.code[..prefix].copy_from_slice(&stub);
+    let path=dir.join("linked");
+    fs::write(&path,elf::segmented_executable(&image.code,&image.rodata,&image.data,image.bss).unwrap()).unwrap();
+    fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
+}
