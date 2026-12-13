@@ -172,3 +172,43 @@ fn link_real_c_writable_data(){
         assert_eq!(Command::new(path).status().unwrap().code(),Some(expected));
     }
 }
+
+#[test]
+fn link_real_c_data_pointer(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dir=std::env::temp_dir().join(format!("vauil-c-pointer-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    for (name,src) in [
+        ("pointer","static long value=42; static long *volatile pointer=&value; long fixture(long x){return *pointer+x;}"),
+        ("unresolved","extern long missing(long); long fixture(long x){return missing(x)+1;}")
+    ] {
+        let source=dir.join(format!("{name}.c"));
+        let obj=dir.join(format!("{name}.o"));
+        fs::write(&source,src).unwrap();
+        assert!(Command::new("cc").args(["-c","-O2","-fno-pic","-fno-pie","-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"])
+            .arg(source).arg("-o").arg(&obj).status().unwrap().success());
+        let bytes=fs::read(obj).unwrap();
+        if name=="unresolved" {
+            assert_eq!(object::link_segmented_object(&bytes,32,"fixture").unwrap_err(),"unresolved symbol");
+            continue;
+        }
+        let secs=object::sections(&bytes).unwrap();
+        let data_index=secs.iter().position(|s|s.name==".data").unwrap();
+        let rela=secs.iter().position(|s|s.kind==4 && s.info as usize==data_index).unwrap();
+        assert!(object::relocations(&secs,rela).unwrap().iter().any(|r|r.kind==1));
+        let mut stub=vec![0xbf,0,0,0,0,0xe8,0,0,0,0,0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+        let mut image=object::link_segmented_object(&bytes,stub.len(),"fixture").unwrap();
+        let layout=elf::segment_layout(image.code.len(),image.rodata.len(),image.data.len(),image.bss).unwrap();
+        let delta=i32::try_from(image.entry-layout.code-10).unwrap();
+        stub[6..10].copy_from_slice(&delta.to_le_bytes());
+        image.code[..stub.len()].copy_from_slice(&stub);
+        let path=dir.join("linked");
+        fs::write(&path,elf::segmented_executable(&image.code,&image.rodata,&image.data,image.bss).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
+    }
+}
