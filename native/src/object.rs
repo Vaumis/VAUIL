@@ -364,3 +364,54 @@ fn archive_boundaries(){
     assert!(archive_members(b"!<thin>\n").is_err());
     assert!(link_archive_text(&b,&["missing.o"],0,&[],&[&[]]).is_err());
 }
+
+/// Link one restricted ELF object containing .text and read-only constants.
+/// Addresses must be provided by the segmented executable layout. Relocations
+/// into .rodata, writable sections and external symbols are not supported.
+pub fn link_readonly_object(bytes:&[u8],text_base:u64,rodata_base:u64)
+    ->Result<(Vec<u8>,Vec<u8>),&'static str>
+{
+    let secs=sections(bytes)?;
+    let mut texts=secs.iter().enumerate().filter(|(_,s)|s.name==".text");
+    let (text,t)=texts.next().ok_or("missing text")?;
+    if texts.next().is_some() || t.kind!=1 || t.flags!=6 || t.data.is_empty() {
+        return Err("unsupported text");
+    }
+    let mut constants=secs.iter().enumerate().filter(|(_,s)|s.name==".rodata");
+    let (ro,r)=constants.next().ok_or("missing rodata")?;
+    if constants.next().is_some() || r.kind!=1 || r.flags!=2 || r.data.is_empty() {
+        return Err("unsupported rodata");
+    }
+    if t.data.len()>2*1024*1024 || r.data.len()>2*1024*1024 {
+        return Err("section size limit");
+    }
+    let headers=slice(bytes,number(bytes,40,8)?,(secs.len()*64) as u64)?;
+    for (i,s) in secs.iter().enumerate(){
+        let h=&headers[i*64..][..64];
+        if i!=text && i!=ro && s.flags&2!=0 && number(h,32,8)?!=0 {
+            return Err("unsupported allocated section");
+        }
+        if s.name==".note.GNU-stack" && s.flags&4!=0 {
+            return Err("executable stack not supported");
+        }
+        if (s.kind==4 || s.kind==9) && s.info as usize==ro {
+            return Err("rodata relocations not supported");
+        }
+    }
+    for (index,base) in [(text,text_base),(ro,rodata_base)] {
+        let align=number(&headers[index*64..][..64],48,8)?.max(1);
+        if !align.is_power_of_two() || align>4096 || base%align!=0 {
+            return Err("unsupported section alignment");
+        }
+    }
+    let text_end=text_base.checked_add(t.data.len() as u64).ok_or("address overflow")?;
+    rodata_base.checked_add(r.data.len() as u64).ok_or("address overflow")?;
+    if rodata_base%4096!=0 || (text_end-1)/4096>=rodata_base/4096 {
+        return Err("overlapping segment pages");
+    }
+    let mut bases=vec![None;secs.len()];
+    bases[text]=Some(text_base);
+    bases[ro]=Some(rodata_base);
+    let linked=link_section(&secs,text,&bases,&std::collections::BTreeMap::new())?;
+    Ok((linked,r.data.to_vec()))
+}
