@@ -518,6 +518,10 @@ fn segmented_input(bytes:&[u8])->Result<SegmentedInput<'_>,&'static str>{
         if s.name==".note.GNU-stack" && s.flags&4!=0 {
             return Err("executable stack not supported");
         }
+        // Do not silently weaken a source section intended to become read-only.
+        if s.name==".data.rel.ro" || s.name.starts_with(".data.rel.ro."){
+            return Err("RELRO section not supported");
+        }
         let slot=match segment_slot(s.name){
             Some(slot)=>slot,
             None=>{if s.flags&2!=0 && size!=0{return Err("unsupported allocated section");}continue;}
