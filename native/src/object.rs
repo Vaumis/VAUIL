@@ -88,10 +88,10 @@ pub fn relocations(sections:&[Section<'_>],index:usize)->Result<Vec<Relocation>,
     let s=sections.get(index).ok_or("invalid relocation index")?;
     if s.kind!=4 || s.entry_size!=24 || s.data.len()%24!=0 || s.data.len()/24>65536{return Err("unsupported relocation table");}
     let count=symbols(sections,s.link as usize)?.len();
-    relocations_with_count(sections,index,count)
+    relocations_with_count(sections,index,count,true)
 }
 // Only used once the referenced symbol table has been fully validated.
-fn relocations_with_count(sections:&[Section<'_>],index:usize,count:usize)->Result<Vec<Relocation>,&'static str>{
+fn relocations_with_count(sections:&[Section<'_>],index:usize,count:usize,allow_got:bool)->Result<Vec<Relocation>,&'static str>{
     let s=sections.get(index).ok_or("invalid relocation index")?;
     if s.kind!=4 || s.entry_size!=24 || s.data.len()%24!=0 || s.data.len()/24>65536{return Err("unsupported relocation table");}
     let target=sections.get(s.info as usize).ok_or("invalid relocation target")?;
@@ -103,7 +103,7 @@ fn relocations_with_count(sections:&[Section<'_>],index:usize,count:usize)->Resu
         let symbol=(info>>32) as u32;
         let kind=info as u32;
         if symbol as usize>=count{return Err("invalid relocation symbol");}
-        let width=match kind{1=>8,2|4=>4,_=>return Err("unsupported relocation kind")};
+        let width=match kind{1=>8,2|4=>4,9|41|42 if allow_got=>4,_=>return Err("unsupported relocation kind")};
         if offset.checked_add(width).ok_or("relocation overflow")?>target.data.len() as u64{return Err("relocation outside target");}
         out.push(Relocation{offset,symbol,kind,addend:number(e,16,8)? as i64});
     }
@@ -225,7 +225,7 @@ pub fn link_section(sections:&[Section<'_>],target:usize,bases:&[Option<u64>],ex
         if table.is_some_and(|v|v!=s.link){return Err("mixed symbol tables");}
         if table.is_none(){validated=symbols(sections,s.link as usize)?;table=Some(s.link);}
         if records.len().checked_add(s.data.len()/24).ok_or("relocation limit")?>65536{return Err("relocation limit");}
-        records.extend(relocations_with_count(sections,i,validated.len())?);
+        records.extend(relocations_with_count(sections,i,validated.len(),false)?);
     }
     let addresses=match table{
         Some(_)=>resolve_symbols(sections,&validated,bases,externals)?,
@@ -564,7 +564,8 @@ fn place_segment(cursor:usize,origin:u64,size:usize,align:usize)->Result<(usize,
 
 /// Explicit manifest, ordered input, bounded static linker. Only function
 /// and ordinary data exports in placed sections are supported. No implicit
-/// symbol search, weak/common definitions, GOT/TLS, or foreign-code sandbox.
+/// symbol search, weak/common definitions, dynamic GOT/TLS, or sandbox.
+/// Static GOT slots are read-only; GOTPCRELX instructions are not relaxed.
 pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
     exports:&[(&str,usize)],imports:&[&[&str]],entry:&str)
     ->Result<SegmentedObject,&'static str>
@@ -600,6 +601,37 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
             lengths[slot]=end;
         }
     }
+    // Collect and validate relocation records before choosing final addresses,
+    // since every referenced GOT slot changes the read-only segment size.
+    let mut all_records=Vec::with_capacity(parsed.len());
+    let mut got_symbols=BTreeSet::new();
+    let mut relocation_count=0usize;
+    for (owner,p) in parsed.iter().enumerate(){
+        let mut records:Vec<Vec<Relocation>>=(0..p.parts.len()).map(|_|Vec::new()).collect();
+        for (i,s) in p.sections.iter().enumerate(){
+            if s.kind!=4 && s.kind!=9{continue;}
+            if s.kind!=4 || s.link as usize!=p.table{return Err("unsupported relocation table");}
+            let target=s.info as usize;
+            let part=p.part_lookup.get(target).copied().flatten().ok_or("unsupported relocation target")?;
+            if p.parts[part].slot==3{return Err("unsupported BSS relocation target");}
+            relocation_count=relocation_count.checked_add(s.data.len()/24).ok_or("relocation limit")?;
+            if relocation_count>65536{return Err("relocation limit");}
+            let rels=relocations_with_count(&p.sections,i,p.symbols.len(),true)?;
+            for r in &rels{
+                if matches!(r.kind,9|41|42){
+                    got_symbols.insert((owner,r.symbol));
+                    if got_symbols.len()>65536{return Err("GOT slot limit");}
+                }
+            }
+            records[part].extend(rels);
+        }
+        all_records.push(records);
+    }
+    let got_start=if got_symbols.is_empty(){lengths[1]}else{
+        let (start,end)=place_segment(lengths[1],0,got_symbols.len()*8,8)?;
+        lengths[1]=end;
+        start
+    };
     let bss_align=parsed.iter().flat_map(|p|p.parts.iter())
         .filter(|p|p.slot==3).map(|p|p.align).max().unwrap_or(1);
     let (_,padded_data)=place_segment(lengths[2],0,0,bss_align)?;
@@ -659,26 +691,31 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
         }
     }
     let mut images=[vec![0xcc;lengths[0]],vec![0;lengths[1]],vec![0;lengths[2]]];
-    let mut relocation_count=0usize;
+    let mut got_rewrites=BTreeMap::new();
+    for (index,(owner,symbol)) in got_symbols.into_iter().enumerate(){
+        let value=addresses[owner][symbol as usize].ok_or("unresolved GOT symbol")?;
+        let offset=got_start+index*8;
+        images[1][offset..offset+8].copy_from_slice(&value.to_le_bytes());
+        let synthetic=u32::try_from(addresses[owner].len()).map_err(|_|"GOT symbol limit")?;
+        addresses[owner].push(Some(layout.rodata+offset as u64));
+        got_rewrites.insert((owner,symbol),synthetic);
+    }
     for (owner,p) in parsed.iter().enumerate(){
-        let mut records:Vec<Vec<Relocation>>=(0..p.parts.len()).map(|_|Vec::new()).collect();
-        for (i,s) in p.sections.iter().enumerate(){
-            if s.kind!=4 && s.kind!=9{continue;}
-            if s.kind!=4 || s.link as usize!=p.table{return Err("unsupported relocation table");}
-            let target=s.info as usize;
-            let part=p.part_lookup.get(target).copied().flatten().ok_or("unsupported relocation target")?;
-            if p.parts[part].slot==3{return Err("unsupported BSS relocation target");}
-            relocation_count=relocation_count.checked_add(s.data.len()/24).ok_or("relocation limit")?;
-            if relocation_count>65536{return Err("relocation limit");}
-            let rels=relocations_with_count(&p.sections,i,p.symbols.len())?;
-            for r in &rels{
+        let records=&mut all_records[owner];
+        for rels in records.iter_mut(){
+            for r in rels{
                 let sym=&p.symbols[r.symbol as usize];
                 if r.kind==4 && sym.section==0 &&
                     public.get(sym.name).is_some_and(|&(_,_,kind)|kind!=2){
                     return Err("call import is not a function");
                 }
+                if matches!(r.kind,9|41|42){
+                    // GOTPCREL(X) = address of GOT slot + A - P. Keep the
+                    // instruction as emitted; don't perform relaxation.
+                    r.symbol=*got_rewrites.get(&(owner,r.symbol)).ok_or("missing GOT slot")?;
+                    r.kind=2;
+                }
             }
-            records[part].extend(rels);
         }
         for (index,part) in p.parts.iter().enumerate(){
             let slot=part.slot;
