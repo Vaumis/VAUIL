@@ -8,6 +8,21 @@ fn slice(b:&[u8],o:u64,n:u64)->Result<&[u8],&'static str>{
     let len=usize::try_from(n).map_err(|_|"size overflow")?;
     b.get(start..start.checked_add(len).ok_or("offset overflow")?).ok_or("truncated section")
 }
+// Bound each NUL search even when many names point into the same string table.
+fn bounded_name(tail:&[u8])->Result<&str,&'static str>{
+    let end=tail.iter().take(1025).position(|x|*x==0).ok_or("unterminated or oversized name")?;
+    std::str::from_utf8(&tail[..end]).map_err(|_|"invalid name encoding")
+}
+#[test]
+fn bounded_elf_names(){
+    let mut name=vec![b'a';1024];name.push(0);
+    assert_eq!(bounded_name(&name).unwrap().len(),1024);
+    name.insert(0,b'a');
+    assert!(bounded_name(&name).is_err());
+    assert!(bounded_name(b"no terminator").is_err());
+    assert!(bounded_name(&[255,0]).is_err());
+    assert_eq!(bounded_name(b"\0").unwrap(),"");
+}
 #[derive(Debug)]
 pub struct Section<'a>{pub name:&'a str,pub kind:u32,pub flags:u64,pub data:&'a [u8],pub link:u32,pub entry_size:u64,pub info:u32}
 pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
@@ -24,8 +39,7 @@ pub fn sections(b:&[u8])->Result<Vec<Section<'_>>,&'static str>{
     for h in table.chunks_exact(64){
         let start=number(h,0,4)? as usize;
         let tail=strings.get(start..).ok_or("invalid name")?;
-        let end=tail.iter().position(|x|*x==0).ok_or("unterminated name")?;
-        let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid name encoding")?;
+        let name=bounded_name(tail)?;
         let kind=number(h,4,4)? as u32;
         let data=if kind==8{&[][..]}else{slice(b,number(h,24,8)?,number(h,32,8)?)?};
         result.push(Section{name,kind,flags:number(h,8,8)?,data,link:number(h,40,4)? as u32,entry_size:number(h,56,8)?,info:number(h,44,4)? as u32});
@@ -49,8 +63,7 @@ pub fn symbols<'a>(sections:&[Section<'a>],index:usize)->Result<Vec<Symbol<'a>>,
     let mut out=Vec::new();
     for e in s.data.chunks_exact(24){
         let tail=strings.data.get(number(e,0,4)? as usize..).ok_or("invalid symbol name")?;
-        let end=tail.iter().position(|x|*x==0).ok_or("unterminated symbol")?;
-        let name=std::str::from_utf8(&tail[..end]).map_err(|_|"invalid symbol encoding")?;
+        let name=bounded_name(tail)?;
         let section=number(e,6,2)? as u16;
         if section==0xffff || (section<0xff00 && section as usize>=sections.len()){return Err("unsupported symbol section");}
         out.push(Symbol{name,info:e[4],section,value:number(e,8,8)?,size:number(e,16,8)?});
@@ -74,7 +87,13 @@ pub struct Relocation {pub offset:u64,pub symbol:u32,pub kind:u32,pub addend:i64
 pub fn relocations(sections:&[Section<'_>],index:usize)->Result<Vec<Relocation>,&'static str>{
     let s=sections.get(index).ok_or("invalid relocation index")?;
     if s.kind!=4 || s.entry_size!=24 || s.data.len()%24!=0 || s.data.len()/24>65536{return Err("unsupported relocation table");}
-    let syms=symbols(sections,s.link as usize)?;
+    let count=symbols(sections,s.link as usize)?.len();
+    relocations_with_count(sections,index,count)
+}
+// Only used once the referenced symbol table has been fully validated.
+fn relocations_with_count(sections:&[Section<'_>],index:usize,count:usize)->Result<Vec<Relocation>,&'static str>{
+    let s=sections.get(index).ok_or("invalid relocation index")?;
+    if s.kind!=4 || s.entry_size!=24 || s.data.len()%24!=0 || s.data.len()/24>65536{return Err("unsupported relocation table");}
     let target=sections.get(s.info as usize).ok_or("invalid relocation target")?;
     if s.info==0 || target.kind!=1{return Err("unsupported relocation target");}
     let mut out=Vec::new();
@@ -83,7 +102,7 @@ pub fn relocations(sections:&[Section<'_>],index:usize)->Result<Vec<Relocation>,
         let info=number(e,8,8)?;
         let symbol=(info>>32) as u32;
         let kind=info as u32;
-        if symbol as usize>=syms.len(){return Err("invalid relocation symbol");}
+        if symbol as usize>=count{return Err("invalid relocation symbol");}
         let width=match kind{1=>8,2|4=>4,_=>return Err("unsupported relocation kind")};
         if offset.checked_add(width).ok_or("relocation overflow")?>target.data.len() as u64{return Err("relocation outside target");}
         out.push(Relocation{offset,symbol,kind,addend:number(e,16,8)? as i64});
@@ -197,18 +216,19 @@ pub fn link_section(sections:&[Section<'_>],target:usize,bases:&[Option<u64>],ex
     if target==0 || t.kind!=1 || t.flags&6!=6 || t.flags&1!=0{return Err("unsupported executable section");}
     let base=bases[target].ok_or("unplaced target")?;
     let mut table=None;
+    let mut validated=Vec::new();
     let mut records=Vec::new();
     for (i,s) in sections.iter().enumerate(){
         if s.info as usize!=target{continue;}
         if s.kind==9{return Err("unsupported REL table");}
         if s.kind!=4{continue;}
         if table.is_some_and(|v|v!=s.link){return Err("mixed symbol tables");}
-        table=Some(s.link);
+        if table.is_none(){validated=symbols(sections,s.link as usize)?;table=Some(s.link);}
         if records.len().checked_add(s.data.len()/24).ok_or("relocation limit")?>65536{return Err("relocation limit");}
-        records.extend(relocations(sections,i)?);
+        records.extend(relocations_with_count(sections,i,validated.len())?);
     }
     let addresses=match table{
-        Some(i)=>resolve_symbols(sections,&symbols(sections,i as usize)?,bases,externals)?,
+        Some(_)=>resolve_symbols(sections,&validated,bases,externals)?,
         None=>Vec::new()
     };
     apply_relocations(t.data,base,&records,&addresses)
@@ -597,7 +617,7 @@ pub fn link_segmented_objects(objects:&[&[u8]],prefix:usize,
                 index==target && size!=0)).ok_or("unsupported relocation target")?;
             relocation_count=relocation_count.checked_add(s.data.len()/24).ok_or("relocation limit")?;
             if relocation_count>65536{return Err("relocation limit");}
-            let rels=relocations(&p.sections,i)?;
+            let rels=relocations_with_count(&p.sections,i,p.symbols.len())?;
             for r in &rels{
                 let sym=&p.symbols[r.symbol as usize];
                 if r.kind==4 && sym.section==0 &&
