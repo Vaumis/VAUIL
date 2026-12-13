@@ -1,8 +1,11 @@
 #![cfg(all(target_os="linux",target_arch="x86_64"))]
 use std::{collections::BTreeMap,fs,os::unix::fs::PermissionsExt,process::Command};
 use vauil_native::{object,elf};
+// Avoid concurrent subprocess creation inheriting an open executable descriptor.
+static EXEC_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[test]
 fn link_real_c_object(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dir=std::env::temp_dir().join(format!("vauil-c-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     struct Cleanup(std::path::PathBuf);
@@ -42,6 +45,7 @@ fn link_real_c_object(){
 
 #[test]
 fn link_two_c_objects(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dir=std::env::temp_dir().join(format!("vauil-c-multi-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     struct Cleanup(std::path::PathBuf);
@@ -89,6 +93,7 @@ fn link_two_c_objects(){
 
 #[test]
 fn link_real_c_readonly_data(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dir=std::env::temp_dir().join(format!("vauil-c-rodata-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     struct Cleanup(std::path::PathBuf);
