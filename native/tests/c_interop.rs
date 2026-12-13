@@ -128,3 +128,47 @@ fn link_real_c_readonly_data(){
     fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(Command::new(path).status().unwrap().code(),Some(42));
 }
+
+#[test]
+fn link_real_c_writable_data(){
+    let _guard=EXEC_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dir=std::env::temp_dir().join(format!("vauil-c-data-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(dir.clone());
+    for (name,src,expected,initialized) in [
+        ("mixed","static long value=19; static long zero; static const long values[]={23,99}; long fixture(long x){value+=values[x]; zero+=value; return zero;}",107,true),
+        ("bss","static volatile long zero; long fixture(long x){zero+=x+21; return zero;}",42,false)
+    ] {
+        let source=dir.join(format!("{name}.c"));
+        let obj=dir.join(format!("{name}.o"));
+        fs::write(&source,src).unwrap();
+        assert!(Command::new("cc").args(["-c","-O2","-fPIC","-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables","-fno-unwind-tables","-fcf-protection=none"])
+            .arg(source).arg("-o").arg(&obj).status().unwrap().success());
+        let bytes=fs::read(obj).unwrap();
+        // Invoke the same function twice: mutable state and BSS must persist
+        // across calls. Exit with the second result.
+        let mut stub=vec![0xbf,0,0,0,0,0xe8,0,0,0,0,
+            0xbf,0,0,0,0,0xe8,0,0,0,0,
+            0x89,0xc7,0xb8,60,0,0,0,0x0f,0x05];
+        let mut linked=object::link_segmented_object(&bytes,stub.len(),"fixture").unwrap();
+        assert_eq!(object::link_segmented_object(&bytes,stub.len(),"fixture").unwrap(),linked);
+        assert!(object::link_segmented_object(&bytes,stub.len(),"missing").is_err());
+        assert!(object::link_segmented_object(&bytes,0,"fixture").is_err());
+        assert_eq!(linked.bss,8);
+        if initialized {assert_eq!(&linked.data[..8],&19i64.to_le_bytes());}
+        else {assert!(linked.data.is_empty());}
+        let layout=elf::segment_layout(linked.code.len(),linked.rodata.len(),linked.data.len(),linked.bss).unwrap();
+        for offset in [6usize,16] {
+            let delta=i32::try_from(linked.entry as i64-(layout.code+offset as u64+4) as i64).unwrap();
+            stub[offset..offset+4].copy_from_slice(&delta.to_le_bytes());
+        }
+        linked.code[..stub.len()].copy_from_slice(&stub);
+        let path=dir.join(name);
+        fs::write(&path,elf::segmented_executable(&linked.code,&linked.rodata,&linked.data,linked.bss).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(Command::new(path).status().unwrap().code(),Some(expected));
+    }
+}
